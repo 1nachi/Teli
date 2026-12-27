@@ -42,21 +42,31 @@ models already cached, no standalone `llama-server`.
 - **Alternatives**: Init model as old-project (rejected for v1, above);
   operator manually picks model (violates User Story 1's point).
 
-## R-03 Serving backend: Ollama only in v1, adapter interface kept — **Departure (scope)**
+## R-03 Serving backends: none primary, chosen per preset/host — amended 2026-12-27
 
-- **Decision**: One serving adapter implemented (Ollama); the adapter
-  interface (`start/chat/stop/metrics`) is the contract other backends
-  (llama.cpp, vLLM, remote API) implement later.
-- **Rationale**: Ollama is installed and the models are already cached on the
-  reference host — zero-download bootstrap is testable today. Old-project's
-  multi-backend matrix (llama-server forks, PrismML PTQ1_0, vLLM, MLX) is
-  real portability value but pure cost before the first goal runs. Principle
-  VI requires no lock-in, which the interface satisfies; it does not require
-  N backends on day one.
-- **Alternatives**: llama.cpp direct (more control over KV/flags, but not
-  installed and needs build management); building on an existing agent
-  harness (opencode etc.) — rejected: Teli's mission is to own its control
-  loop and audit trail, and harness lock-in is what Principle VI forbids.
+- **Decision**: No backend is primary. Each catalog preset names the
+  backend(s) it can run on (Ollama, llama.cpp, vLLM, MLX, remote API);
+  bootstrap/validator selects, per host and preset, whichever backend is
+  best for that combination (installed/available, fits VRAM/RAM, supports
+  the needed features such as hybrid offload or KV-cache control), and
+  records the choice + evidence in the audit log. All backends implement
+  one adapter contract (`start/chat/stop/metrics`); the control loop never
+  knows which backend is underneath. Adapters are implemented as presets
+  need them: Ollama and llama.cpp first (both relevant on Linux/NVIDIA;
+  llama.cpp for fine-grained offload/KV control, Ollama for zero-setup
+  model management), vLLM/MLX/API by the same contract when a host profile
+  or preset calls for them.
+- **Rationale**: Operator direction (2026-12-27): no backend primary, all
+  used as needed where one is better than another. This is Principle VI
+  (no lock-in, interchangeable implementations) applied literally, and it
+  pairs with R-04: hybrid-offload presets may prefer llama.cpp, simple
+  VRAM-resident presets may prefer Ollama, Apple hosts MLX, big-GPU hosts
+  vLLM. Selection is deterministic catalog/validator logic, not model
+  judgment, so it stays testable.
+- **Alternatives**: Ollama-only v1 (rejected by operator — convenience on
+  the reference host does not justify a primary); building on an existing
+  agent harness (opencode etc.) — rejected: Teli owns its control loop and
+  audit trail, and harness lock-in is what Principle VI forbids.
 
 ## R-04 Model class for v1: VRAM-resident 8–9B by default; hybrid offload optional — **Departure**
 

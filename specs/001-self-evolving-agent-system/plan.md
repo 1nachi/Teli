@@ -95,7 +95,7 @@ system; see Scope & deferrals.
 | III. Evidence-Driven, Need-Based Evolution (Default) | No speculative self-modification | v1 ships **no** self-evolution; it ships the evidence substrate (audit, gap records as data) evolution will later consume. SC-007 holds trivially | PASS |
 | IV. Lagged Repair Ratchet (Default) | Repair trails live system, slots preserved | v1 implements slots + preserved recovery points + deterministic recovery core, but **not** the full lag-2 ratchet/qualification suite — nothing self-modifies yet, so there is no ratchet to lag. Deferred explicitly, seam kept | PASS (scoped) |
 | V. Deterministic Safety, AI Judgment (Default) | Safety in code, judgment in model | Probe, catalog validation, approval classifier, budgets, model lock, snapshot/rollback are deterministic and unit-tested; model does planning, coding, diagnosis | PASS |
-| VI. Portable, Offline-First, No Lock-In (Default) | Probe-then-select from curated catalog; interchangeable backends | Catalog + deterministic validator; serving behind an adapter interface (Ollama in v1, others later); fully usable offline once models are cached | PASS |
+| VI. Portable, Offline-First, No Lock-In (Default) | Probe-then-select from curated catalog; interchangeable backends | Catalog + deterministic validator; serving behind an adapter interface, no backend primary; catalog/validator picks per preset+host; fully usable offline once models are cached | PASS |
 | VII. Stewardship, Legibility, Simplicity (Default) | Bounded resources, auditable, simplest mechanism | Download/disk/time/step budgets enforced in code; every generation a reviewable git diff; stdlib-first dependencies; license metadata in catalog records | PASS |
 
 No unjustified violations. Complexity Tracking is therefore empty; scoped
@@ -132,7 +132,7 @@ contracts; the CLI is the only external surface.
                  └──────┬──┘ └──────┘ └─────────┘  │ slots/ snapshots │
                         │                          └──────────────────┘
                  ┌──────▼───────────────┐   ┌────────────────────────┐
-                 │ Ollama (v1 backend)  │   │ catalog/ (in repo)     │
+                 │ backend adapter (per preset)  │   │ catalog/ (in repo)     │
                  │ local model, 8 GiB   │   │ models, presets,       │
                  └──────────────────────┘   │ profiles, checksums    │
                                             └────────────────────────┘
@@ -156,7 +156,7 @@ src/teli/
   probe.py               # host probing → HostProfile (FR-001)
   catalog.py             # catalog load, checksum verify, selection
   bootstrap.py           # bootstrap state machine + fallback (FR-002/003)
-  serving.py             # backend adapter interface + Ollama adapter
+  serving.py             # backend adapter interface + adapters (Ollama, llama.cpp, ...)
   model_lock.py          # one-resident-model lock (FR-009)
   control.py             # goal → work units → plan/act/verify loop
   approval.py            # deterministic action classifier + modes (FR-023)
@@ -246,7 +246,8 @@ to audit.
   honest path to a working system). Adapter interface (`start/chat/stop/
   metrics`) keeps llama.cpp/vLLM/API backends addable without control-loop
   changes (Principle VI).
-- `OLLAMA_KEEP_ALIVE=0` semantics: unload after goal completion or idle
+- Unload-after-goal semantics (e.g. Ollama `keep_alive=0`, llama.cpp server
+  stop): unload after goal completion or idle
   timeout; wait for VRAM release before next acquire. Context size is set
   from the preset so weights + KV ≤ usable VRAM − 1 GiB headroom; on the
   reference host that means a ~6–7 GB Q4-class 8–9B model (e.g. the cached
