@@ -54,18 +54,27 @@ models already cached, no standalone `llama-server`.
   algorithm, not a judgement call: the validator walks the preset's
   ordered list and eliminates backends that fail, in order, (1) policy
   (`allow_api` for remote API, `allow_offload` for hybrid presets),
-  (2) availability (runtime probed present / API reachable), (3) memory
-  fit (VRAM, and RAM headroom for offload per R-04), (4) required
-  features (`runtime_requirements`); the **first surviving backend
-  wins**. `Preset.eligible_backends[]` is the authoritative ordered
+  (2) availability (per daemon kind: binary present + version in the
+  per-backend supported range + daemon reachable **or startable** for
+  Ollama; endpoint configured + credential env present for the API —
+  never a bare presence/reachability check), (3) memory
+  fit (VRAM, and RAM headroom for offload per R-04), (4)
+  `runtime_requirements.required_features[]` ⊆ provided features; the
+  **first surviving backend wins**. (Cycle-3 correction: an earlier
+  draft of this paragraph summarised availability too loosely, which
+  contradicted the daemon semantics below; the per-daemon-kind rule
+  is the decision.) The reference-tier
+  preset chain is local-first with the **API preset last**, so
+  automatic selection reaches a remote API only after every local
+  preset is rejected and only under `allow_api`. `Preset.eligible_backends[]` is the authoritative ordered
   list; `ModelRecord.runtime_requirements.eligible_backends[]` is a
   constraint intersected with it, never a second order. Availability
   is per daemon kind (data-model.md `BackendRecord.daemon`): for Ollama,
   binary present + version in the catalog-declared supported range +
   (daemon reachable **or startable** — the adapter starts `ollama serve`
   itself before acquire/shadow, audited, ownership recorded, and leaves
-  a Teli-started daemon running; it never kills an operator-started
-  one); for llama.cpp/vLLM/MLX, binary present + version in range (the
+  a Teli-started daemon running; it never kills an external
+  (operator- or other-state-dir-started) one); for llama.cpp/vLLM/MLX, binary present + version in range (the
   adapter starts the server); for the remote API, endpoint configured +
   credential env var present (key never stored), version range n/a;
   the `stub` backend is test-only and validator-rejected without
@@ -82,8 +91,12 @@ models already cached, no standalone `llama-server`.
   backends implement one adapter contract (`start/chat/stop/metrics`);
   the control loop never knows which backend is underneath. Adapters
   are implemented as presets need them: Ollama and llama.cpp first,
-  vLLM/MLX/API by the same contract when a host profile or preset
-  calls for them.
+  the remote-API adapter in US2 (tasks.md T049 — before it lands,
+  `--allow-api` validates/selects but shadow fails as an audited infra
+  failure), vLLM/MLX by the same contract when a host profile or
+  preset calls for them. Daemon ownership is keyed by
+  backend@endpoint in `state/daemon.json`; a reachable daemon with no
+  record in this state dir is external and never killed (cycle 3).
 - **Provisioning (v1)**: the reference host has Ollama installed and no
   `llama-server`, so reference-tier presets declare `eligible_backends:
   [ollama]` only until llama.cpp provisioning exists — the validator

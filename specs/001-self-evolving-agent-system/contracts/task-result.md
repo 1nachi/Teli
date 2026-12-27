@@ -88,9 +88,14 @@ is how `find -exec` class bugs happen.
 
 **Shell grammar.** Tokenise with POSIX-shell rules (`shlex`-equivalent).
 The only compound forms classified segment-wise are `&&`, `||`, `;`, `|`,
-`&`, newlines, subshells `(…)`, and command substitution `$(…)`/backticks —
+newlines, subshells `(…)`, and command substitution `$(…)`/backticks —
 every segment (including substituted commands) is classified and the worst
-wins. **Any other shell construct asks (destructive)**: arithmetic expansion
+wins. **Background execution asks (destructive)**: a bare `&` operator
+(not `&&`, not the `&>`/`2>&1` redirect forms), and the executables/
+builtins `nohup`, `setsid`, and `disown` in any form — a goal action
+must finish inside its own process group where the executor can reap
+it (executor rules below); nothing a goal starts may outlive the
+action. **Any other shell construct asks (destructive)**: arithmetic expansion
 `$((…))`, brace expansion `{a,b}`, process substitution `<(…)`/`>(…)`,
 heredocs/herestrings, `case`/`if`/`for`/
 `while`/`until`/`select`, function definitions, `time`/`command`/`coproc`/
@@ -127,9 +132,10 @@ make the segment destructive; the list is **closed** by name and prefix:
 `LUA_CPATH` (prefix match is case-sensitive as written; `npm_config_*` is
 the lowercase form npm itself reads). Any other
 assignment is recorded and does not change classification.
-Wrapper executables (`env`, `xargs`, `timeout`, `nice`, `nohup`, `bash -c`,
+Wrapper executables (`env`, `xargs`, `timeout`, `nice`, `bash -c`,
 `sh -c`, `python -c`, `python -m`) are classified by their inner command
-where it can be extracted exactly, otherwise destructive; `python -c`/`-m`
+where it can be extracted exactly, otherwise destructive (`nohup` is
+not a wrapper here — it asks outright, background rule above); `python -c`/`-m`
 with arbitrary code is destructive unless the module is on the routine
 allowlist (`pytest` via the test-runner rule below). `env` with any
 execution-altering assignment (above) is destructive.
@@ -142,8 +148,25 @@ included).
 **Executable resolution — classifier mirrors executor exactly.** The
 executor runs shell actions with a **pinned PATH** and cwd = workspace:
 `<workspace>/.venv/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin`
-(environment otherwise inherited, with `PATH` overridden; leading
-assignments are classified per the env rules above). The classifier
+(environment otherwise inherited, with `PATH` overridden and
+**credential variables scrubbed**: the variable named by
+`Policy.api_credential_env` and every variable whose name matches
+`*_KEY`, `*_TOKEN`, or `*_SECRET` are **removed** from the action
+environment before execution — the API adapter reads its credential
+from the control process's own environment and never passes it to a
+shell action; the same scrub applies to operator `--accept` commands
+and shadow-probe code. A leading assignment to a credential-pattern
+name in the command itself is destructive (it would reintroduce what
+the scrub removed); leading assignments otherwise are classified per
+the env rules above). **Process-group reaping (executor, normative)**:
+each shell action runs in its own process group (`start_new_session`);
+on action end, timeout, operator stop, and claim loss the executor
+terminates the **whole group** — SIGTERM to the group, 2 s grace,
+SIGKILL to the group, then reaps — so no child of an action survives
+it. (Trusted-workspace residual, stated honestly: workspace code that
+deliberately daemonises itself out of the group — `setsid` from inside
+a test runner — escapes reaping; the classifier makes proposing that
+directly ask, but v1 has no OS containment.) The classifier
 resolves a bare command name in **that exact order** and classifies by
 the resolved path: routine only if it resolves into one of those pinned
 directories — with `<workspace>/.venv/bin` counting **only for runner
@@ -159,24 +182,27 @@ path (`./script.sh`) under the workspace-script rule below.
 is `-l -a`; `head -n5` and `head -n 5` are the same allowed option; a
 bundled flag containing any unlisted letter asks.
 
-**Teli's own checkout is never routine to write (SC-007).** Writes —
-`file_edit`, shell redirects, `cp`/`mv`/`tee`/`sed -i`/etc. targets — that
-resolve inside Teli's own repo checkout **anywhere**: every file directly
-in the repo root (`README.md`, `.gitignore`, `pyproject.toml`, `LICENSE`,
-… — the whole root, not a list) and every path under `src/`, `specs/`,
-`.specify/`, `.agents/`, `.git/`, `catalog/`, `tests/`, `state/`, or
-`old-project/`; or anywhere inside the resolved state directory — are
-**destructive regardless of the goal workspace**, including when the
-workspace *is* Teli's repo. **Lockfiles** are destructive to write in
-**any** workspace, by closed list plus pattern: `uv.lock`, `poetry.lock`,
-`Pipfile.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
-`Cargo.lock`, `go.sum`, `go.work.sum`, `composer.lock`, `Gemfile.lock`,
-`flake.lock`, and any file matching `*.lock`. Direct writes under any
-repo's `.git/` are likewise destructive in any workspace (git commands
-themselves are classified below). v1 has no self-modification mechanism
-through the goal loop: changing Teli itself is operator work outside a
-goal, or a later feature with recovery-point promotion. (Reads of
-Teli's checkout follow the normal workspace rules.)
+**Teli's own checkout is never routine to write (SC-007) — whole tree.**
+Writes — `file_edit`, shell redirects, `cp`/`mv`/`tee`/`sed -i`/etc.
+targets, `git add`/`commit`/`checkout` in that repo — that resolve
+**anywhere inside Teli's own repo checkout** (the resolved realpath of
+the checkout root and every path under it: root files, `src/`,
+`specs/`, `.specify/`, `.agents/`, `.git/`, `catalog/`, `tests/`,
+`state/`, `old-project/`, and any other present or future path — the
+rule is the tree, not an enumerated sublist) or anywhere inside the
+resolved state directory are **destructive regardless of the goal
+workspace**, including when the workspace *is* Teli's repo.
+**Lockfiles** are destructive to write in **any** workspace, by closed
+list plus pattern: `uv.lock`, `poetry.lock`, `Pipfile.lock`,
+`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`,
+`go.sum`, `go.work.sum`, `composer.lock`, `Gemfile.lock`, `flake.lock`,
+and any file matching `*.lock`. Direct writes under any repo's `.git/`
+are likewise destructive in any workspace (git commands themselves are
+classified below). v1 has no self-modification mechanism through the
+goal loop: changing Teli itself is operator work outside a goal, or a
+later feature with recovery-point promotion. (Reads of Teli's checkout
+follow the normal workspace rules: routine only when the workspace is
+the checkout itself, an outside read otherwise.)
 
 **Trusted-workspace threat model (explicit).** This gate is a guardrail
 against *direct* destructive/outward actions proposed as typed actions;
@@ -211,8 +237,15 @@ option asks):
   `-name -iname -path -type -maxdepth -mindepth -size -mtime -newer -empty
   -print -print0` only — **never** `-exec`/`-execdir`/`-ok`/`-okdir`/
   `-delete`/`-fprintf`/`-fls`/`-fprint`/`-fprint0`/`-ls`).
-  Reads outside the workspace → destructive (ask), except a small
-  system-read set (`/proc`, `/sys`, `--version`/`-V` queries).
+  Reads outside the workspace → destructive (ask), except the
+  **named-safe system-read set** (closed, exact paths, read-only):
+  `/proc/cpuinfo`, `/proc/meminfo`, `/proc/uptime`, `/proc/loadavg`,
+  `/proc/version`, `/sys/devices/system/cpu/online`,
+  `/sys/devices/system/cpu/present`, and `--version`/`-V` queries of
+  routine tools. **Every other `/proc` or `/sys` path asks** —
+  `/proc/self/environ`, `/proc/<pid>/cmdline`, `/sys/...` generally —
+  and any write under `/proc` or `/sys` is destructive; there is no
+  `/proc`-or-`/sys`-prefix allowance.
 - `git` forms, **closed option enumeration per subcommand — any unlisted
   option asks** (global git options before the subcommand: only `-C <dir
   inside workspace>` and `--no-pager`; `-c`, `--exec-path`, `--git-dir`,
@@ -274,9 +307,13 @@ option asks):
   Per runner (cwd and path arguments inside the workspace throughout):
   `pytest`/`python -m pytest` — allowed `-q -v -x -s --tb=<literal>
   -k <literal> -m <literal> --maxfail=N --lf --ff --collect-only
-  --durations=N` and test paths inside the workspace; `-p`,
+  --durations=N`, `--junitxml=<path>` / `--junitxml <path>` **with the
+  path resolving inside the workspace** (enumerated routine; the XML
+  report is a workspace file like any test output), and test paths
+  inside the workspace; `-p`,
   `--override-ini`, `-o`/`--override-ini` (any value — ini overrides can
-  load code), `--rootdir`, `-c`/`--config-file`, `--junitxml` outside,
+  load code), `--rootdir`, `-c`/`--config-file`, `--junitxml` resolving
+  **outside** the workspace,
   and plugin autoload from outside the workspace all ask.
   `make` — allowed `-j N`/`-jN`/`--jobs[=N]`, `-n`/`--dry-run`,
   `-k`/`--keep-going`, `-s`/`--silent`, `-B`/`--always-make`, target
@@ -347,6 +384,15 @@ send/publish/spend.
 **`policy_revise` actions** (AI policy revision, Principle I) classify
 **destructive**: they ask in `ask-always` and `ask-destructive`; in
 `never-ask` they execute with audit + a recovery point created first.
+Execution of a granted/never-ask revision takes the **exclusive
+maintenance lock** for its recovery-point + candidate-generation +
+swap section, **wait bound 120 s** (plan.md lock protocol — the
+control process holds no shared lock during execution, so this is a
+fresh exclusive acquisition, never an upgrade); on lock timeout the
+revision is refused + audited (`policy.revision_refused`), the step is
+consumed, and the loop replans. The new policy is installed as a new
+copy-forward generation, never edited in place, and
+`recovery.promoted` (`flow: policy`) is emitted.
 One hard rule in **every** mode, `never-ask` included: the AI may not
 change `autonomy_mode` to a less-asking mode without operator approval
 (Principle I mission boundary — the operator's mission governs how much
@@ -438,6 +484,21 @@ at `<workspace>/bin/git` (asks). Friction cases that must stay routine:
 `echo done 2>&1`, `printf '%s\n' ok 1>&2`, `wc -l file`,
 `git stash list`, `git add src/x.py && git commit -m fix` (ordinary
 workspace), `cargo test --offline`, `go test ./...`, `npm test`.
+Cycle-3 cases: whole-tree checkout writes to a path in **no** previously
+enumerated sublist (e.g. `docs/notes.md`, `newdir/x.py` inside Teli's
+checkout — destructive); `cat /proc/cpuinfo`, `cat /proc/meminfo`,
+`cat /proc/uptime` routine vs `cat /proc/self/environ`,
+`cat /proc/1/cmdline`, `cat /sys/kernel/debug/...`, any `/proc`/`/sys`
+write (ask/destructive); background `sleep 100 &`, `nohup sleep 100`,
+`setsid sleep 100`, `disown` (ask) vs `echo done 2>&1` (routine — not
+background); credential env: an action environment containing
+`TELI_API_KEY`/`FOO_TOKEN`/`BAR_SECRET` reaches the shell with those
+names **absent** (executor test), and `FOO_TOKEN=x ls` asks;
+`pytest --junitxml=reports/junit.xml` routine (inside workspace) vs
+`pytest --junitxml=/tmp/junit.xml` asks; executor reaping: a shell
+action spawning a child (`sh -c 'sleep 100' ` via a workspace script)
+leaves no surviving process after action end, timeout, stop, or claim
+loss.
 
 ## Result envelope (executor/verifier → control)
 
@@ -473,19 +534,26 @@ metrics(handle) -> {load_seconds, peak_vram_mib, tokens_per_second}
 Backends: none primary. Each catalog preset declares
 `eligible_backends[]` as an ordered preference list (Ollama, llama.cpp,
 vLLM, MLX, remote API); the validator eliminates candidates by policy →
-availability → memory fit → required features and picks the first
-survivor, recording every rejection in `selection_trail[]` and the audit
-log (research.md R-03). A backend's provided features, supported
+availability → memory fit → `runtime_requirements.required_features[]`
+and picks the first survivor, recording every rejection in
+`selection_trail[]` and the audit log (research.md R-03). Routing
+fallback switches models in the executable order of plan.md (acquire →
+recovery point → unload current → load candidate → shadow → reload old
+on failure → generation swap), with the model lock held by the control
+process across the whole switch and never released between unload and
+load. A backend's provided features, supported
 version range, and daemon kind are catalog data (`catalog/backends.json`,
 manifest-checksummed, data-model.md `BackendRecord.id`/`BackendRecord.daemon`),
 not adapter hard-coding. **Daemon semantics**: `start()` ensures the
 daemon before acquire/shadow/goal execution — for Ollama, binary present
 + daemon down but startable means the adapter starts `ollama serve`
-(audited `backend.daemon_started`, ownership in `state/daemon.json`);
+(audited `backend.daemon_started`, ownership in `state/daemon.json`
+keyed by `"<backend_id>@<endpoint>"` — data-model.md DaemonRecord);
 a Teli-started daemon persists across invocations and is left running,
 `stop()` unloads the model only (`keep_alive=0`; llama.cpp's per-model
-server child is stopped as model unload), and an operator-started
-daemon is never killed. Availability is therefore binary present +
+server child is stopped as model unload), and a daemon with no record
+in this state dir (operator- or other-state-dir-started: **external**)
+is never killed and never adopted. Availability is therefore binary present +
 (daemon reachable or startable), never "daemon already up". The `api`
 backend's availability is endpoint configured + credential env present
 (key never stored); `stub` is test-only and validator-rejected without
