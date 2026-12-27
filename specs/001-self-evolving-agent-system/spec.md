@@ -13,6 +13,7 @@
 - Q: Which machines must the first release actually run on? → A: Linux x86_64 with NVIDIA GPU first (the operator's machine as reference host); portable design, other hosts validated later.
 - Q: Where should Teli models come from by default in the first release? → A: Local-first — catalog models run on the host; remote APIs only if the operator opts in.
 - Q: By default, which actions should Teli ask permission for before doing them? → A: Only destructive, irreversible or outward-facing actions; routine work is free. This is a default only — other autonomy modes (ask-always, never-ask) must remain available and switchable.
+- Q: How should the operator talk to Teli in the first release? → A: CLI in the terminal — submit goals, status, audit, stop. Richer surfaces may wrap the same core later.
 
 ## User Scenarios & Testing *(mandatory)*
 
@@ -216,6 +217,10 @@ can interrupt or stop execution.
   or outward-facing actions; never ask). The default mode is ask-only-before-destructive;
   the active mode MUST be switchable by the operator and revisable by the AI under the
   constitution, with changes recorded in the audit history.
+
+- **FR-024**: System MUST provide a command-line interface in v1 through which the operator
+  submits goals, inspects status and audit history, and pauses or stops work. Additional
+  interfaces (web, messaging) are out of scope for v1 but MUST NOT be precluded by the design.
 
 ### Key Entities *(include if feature involves data)*
 
