@@ -250,8 +250,11 @@ to audit.
   timeout; wait for VRAM release before next acquire. Context size is set
   from the preset so weights + KV ≤ usable VRAM − 1 GiB headroom; on the
   reference host that means a ~6–7 GB Q4-class 8–9B model (e.g. the cached
-  `qwen3.5:9b`) with modest context, **not** 30B-class hybrid offload
-  (22 GiB RAM, no swap — research.md R-04).
+  `qwen3.5:9b`) with modest context. 30B-class hybrid offload presets exist
+  in the catalog as an opt-in for hosts whose probed RAM headroom passes
+  the validator (at least 8 GiB spare after CPU-resident weights + KV);
+  they are never selected on the 22 GiB/no-swap reference host
+  (research.md R-04).
 - Remote API backend exists only behind explicit `--allow-api` / policy
   opt-in, with the same envelope contract.
 

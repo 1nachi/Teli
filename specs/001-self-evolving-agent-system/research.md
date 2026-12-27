@@ -63,7 +63,13 @@ models already cached, no standalone `llama-server`.
 - **Decision**: v1 presets use fully VRAM-resident models that fit
   weights + KV in ~7.4 GiB usable VRAM with ≥1 GiB headroom (reference:
   cached `qwen3.5:9b` Q4-class, 6.6 GB). 30B-class hybrid CPU/GPU offload is
-  out of v1 scope.
+  an **optional catalog preset** for hosts that can afford it, never the
+  default and never selected on the reference host: the validator only
+  admits an offload preset when probed free RAM covers the CPU-resident
+  weights + KV cache with at least 8 GiB headroom left for OS/desktop, and
+  the operator explicitly opts in (`--allow-offload` / policy). On hosts
+  with 32 GiB+ RAM (or larger VRAM) this makes bigger models available
+  without code changes; on 22 GiB/no-swap hosts it stays off.
 - **Rationale**: Old-project targeted Bonsai 27B PTQ1_0 and 35B-A3B hybrid
   offload on this host. That is frontier-chasing on a machine with 22 GiB
   RAM and **no swap**: one OOM kills the desktop session, and tok/s through
