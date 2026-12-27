@@ -109,7 +109,7 @@ that cannot proceed; it is never `usage`/`not_bootstrapped`/
 | Corrupt `config.json` | Effective `safe-limited` (`config_corrupt`) or `safe-mode` if the overlay is present; `run`/`resume` exit 3, no goal; `status` exit 0 with `preset_id`/`model_id`/`backend_id`/`daemon`/`resident_model` `null` and the corruption named in `integrity_problems[]`; `doctor` integrity exit 1; `policy show` still works (policy is a separate file); `bootstrap`/`rollback` repair |
 | Corrupt `policy.json` | `status` exit 0, `autonomy_mode: null`, corruption in `integrity_problems[]`; `policy show`/`mode` show exit 1 `integrity_failure`; `policy set`/`mode` set exit 1 `integrity_failure`, nothing written (no recovery point taken over a corrupt policy); `run` exit 1 `integrity_failure`, no goal persisted; `doctor` integrity exit 1; repair is rollback, or bootstrap only with `--force` after the operator removes/replaces the file (bootstrap never silently discards a corrupt policy) |
 | Corrupt DB (`teli.db` fails `integrity_check`/unreadable) | `status` exit 0 degraded: `goals: []`, `active_goal_id: null`, `open_gaps: null`, `last_recovery_point_id: null`, corruption in `integrity_problems[]` (arrays stay arrays; `open_gaps` is the one stated `null`-when-unknown count); `run`/`resume`/`pause`/`stop` exit 1 `integrity_failure`, no goal persisted/changed; `rollback --list` exit 0 listing from snapshot dirs + in-scope tags + audit (union minus DB rows); `rollback` proceeds only with `--force` (live goals unknowable — stated in output), otherwise exit 1 `integrity_failure`; `bootstrap` exit 1 `integrity_failure`, previous state retained (it does not copy-forward or discard a corrupt DB); `doctor` integrity exit 1 |
-| Corrupt audit (non-tail line / hash mismatch) | `audit` renders the valid prefix, then a final `{"integrity_failure": true, ...}` line (`--json`) / stderr warning (human), exit 1; `status` exit 0 naming it in `integrity_problems[]`; write-capable commands exit 1 `integrity_failure` before appending (nothing truncates a corrupt non-tail line) — including `bootstrap`/`rollback`, which therefore cannot repair over a corrupt audit; plain/`--safe`/`--clear-safe` `doctor` still runs and still enters/clears safe mode by file, but writes no `doctor-last.json` and appends no audit event (doctor object, exit per form, `warnings[]` names the skipped writes); `doctor --stop-daemon`/`--retire-point` refuse exit 1 `integrity_failure` before acting (data-model.md DoctorRecord). Verification of the complete-line prefix under the audit flock precedes any truncation: an only-torn **tail** is not corruption (verify-then-truncate-then-report), but a corrupt prefix with a torn fragment trailing it is corrupt — fragment left in place, nothing truncated or appended |
+| Corrupt audit (non-tail line / hash mismatch) | `audit` renders the valid prefix, then a final `{"integrity_failure": true, ...}` line (`--json`) / stderr warning (human), exit 1; `status` exit 0 naming it in `integrity_problems[]`; write-capable commands exit 1 `integrity_failure` before appending (nothing truncates a corrupt non-tail line) — including `bootstrap`/`rollback`, which therefore cannot repair over a corrupt audit; plain/`--safe`/`--clear-safe` `doctor` still runs: plain/`--safe` still enter/write safe mode by file, but `--clear-safe` **cannot clear safe mode while the audit is corrupt** (safe mode remains, or is restored/entered if corruption is detected after the clear — doctor section); no form writes `doctor-last.json` or appends an audit event (doctor object, exit per form, `warnings[]` names the skipped writes); `doctor --stop-daemon`/`--retire-point` refuse exit 1 `integrity_failure` before acting (data-model.md DoctorRecord). Verification of the complete-line prefix under the audit flock precedes any truncation: an only-torn **tail** is not corruption (verify-then-truncate-then-report), but a corrupt prefix with a torn fragment trailing it is corrupt — fragment left in place, nothing truncated or appended |
 | Corrupt safe-mode record | Fail closed as safe mode present (combinations table); `status` exit 0, `safe_mode: {entered_at: null, reason: "safe_mode_record_corrupt", entered_by: null}`; `doctor` integrity exit 1 |
 | Malformed catalog (bad JSON/schema/cross-validation/hash mismatch — data-model.md complete list) | `bootstrap` exit 1 `integrity_failure`, no config/readiness change, reasons in `details`; `doctor` integrity problem exit 1 (doctor object); `policy set`/`mode` set candidate check fails exit 1 `integrity_failure`, nothing written; `status`/`run` do not load the catalog and are unaffected |
 | Malformed operator input (unknown preset/key/goal, invalid mode/value/cwd, bad flag form) | Exit 2 with `invalid_preset`/`invalid_policy`/`unknown_goal`/`usage` as tabulated — never `integrity_failure` |
@@ -283,14 +283,16 @@ data-model.md RecoveryPoint).
   post-selection point failure rolls the swap back retaining
   the verified pre-change point (both exit 1
   `recovery_point_failed`, previous state intact). A swap,
-  readiness-write, or safe-mode-clear failure compensates
-  likewise (swap back, recorded readiness/safe-mode restored,
-  candidate removed, both points retained, no
-  `recovery.promoted`/`gap.closed`/`bootstrap.ready`), exit 1
+  readiness-write, safe-mode-clear, or `recovery.promoted`/
+  `recovery.safe_mode_cleared`/`bootstrap.ready` append
+  failure compensates likewise (swap back, recorded
+  readiness/safe-mode restored verbatim, candidate removed,
+  both points retained, no further `gap.closed`/
+  `bootstrap.ready`; events already appended stand), exit 1
   `hard_failure` with `details.previous_retained: true` and
-  `bootstrap.failed` audited, no automatic retry; a failed
-  compensation enters safe mode, `previous_retained: false`
-  (data-model.md). With no live
+  `bootstrap.failed` audited iff appendable, no automatic
+  retry; a failed compensation enters safe mode,
+  `previous_retained: false` (data-model.md). With no live
   generation or an unchanged manifest there is no pre-change
   point. The reported `recovery_point_id` (output, `--json`,
   `bootstrap.ready`, `recovery.promoted`) is always the
@@ -307,6 +309,25 @@ data-model.md RecoveryPoint).
 - **Failure atomicity**: any bootstrap failure (including recovery-point
   snapshot failure) leaves the previous configuration/readiness fully
   intact on re-bootstrap, and leaves no config on first bootstrap.
+  A swap, readiness-write, safe-mode-clear, or
+  `recovery.promoted`/`recovery.safe_mode_cleared`/
+  `policy.adopted`/`bootstrap.ready` append failure after the
+  physical acts compensates on every bootstrap path
+  (catalog-change, non-catalog re-bootstrap, first bootstrap):
+  swap back (first bootstrap: `current` removed), recorded
+  readiness/safe-mode restored verbatim (absence as absence;
+  an adopted pre-bootstrap policy file likewise), candidate
+  generation removed, verified points retained, no further
+  `gap.closed`/`policy.adopted`/`bootstrap.ready` (events
+  already appended stand; a `gap.closed` append failure alone
+  leaves the swap standing), exit 1 `hard_failure` with
+  `details.previous_retained: true` on re-bootstrap / `false`
+  on first bootstrap, `bootstrap.failed` audited iff the audit
+  is appendable, no automatic retry; a failed compensation —
+  including a failed swap-back after a post-selection point
+  failure — enters safe mode and reports
+  `previous_retained: false` (data-model.md acceptance
+  ordering).
   Readiness is persisted in `state/readiness.json` (data-model.md):
   success writes `ready`; automatic-selection exhaustion writes
   `safe-limited` **only if no previous ready configuration exists**
@@ -405,8 +426,10 @@ blocking step.
   (owner dead; or heartbeat > 120 s with owner pid not verifiably
   alive; or heartbeat > 900 s regardless — plan.md) is reclaimed to
   `blocked`/`interrupted` on claim attempt, except that heartbeat
-  age behind a verified exclusive holder, its release grace, or a
-  dead covering holder's synthesized release grace is
+  age behind a verified exclusive holder (covering or
+  unknown-null, `goal_id_unknown: true`), its release grace, or
+  a dead covering/unknown-null holder's synthesized release
+  grace is
   exempt/deferred (plan.md lock protocol). While a maintenance
   operation holds the lock, claim attempts wait up to 30 minutes, then
   exit 2 (goal remains queued). Claim loss mid-action kills the
@@ -479,7 +502,12 @@ pidfile); never requires or starts a model/daemon.
   GapRecords and is `null` exactly when the DB is
   corrupt/unreadable; `warnings[]` carries advisory facts status
   can see read-only (stale daemon record beside a reachable
-  replacement, torn audit tail, catalog changed since promotion)
+  replacement, torn audit tail, catalog changed since promotion,
+  and a missing/corrupt/stale audit index as one
+  `audit_index: <text>` entry — advisory only, never in
+  `integrity_problems[]`, exit still 0, values derived by
+  scanning `audit.jsonl`/the DB, and the index is never
+  rebuilt, created, or written by `status`)
   without clearing or truncating anything.
 - Exit 0 (including unbootstrapped, safe-limited, safe-mode, and no
   active goal) · 2 unknown `--goal` ID or unreadable state dir.
@@ -492,7 +520,13 @@ truncates a torn tail**: a torn last line is reported as a warning
 valid prefix is rendered; the next write-capable command (closed
 enumeration, data-model.md — `doctor` included) truncates it
 after verifying the prefix (a corrupt prefix is never truncated,
-data-model.md). Works in
+data-model.md). A missing/corrupt/stale audit index
+(`state/audit-index.db`, a cache, never a source) changes
+nothing `audit` renders: it scans `audit.jsonl` directly, never
+rebuilds/creates/writes the index, warns on stderr naming
+`audit_index` in human mode, adds **no extra final line** in
+`--json` mode, and its exit code is decided by the audit chain
+alone (plan.md writer matrix). Works in
 safe-limited and safe mode.
 Exit 0 · 2 not bootstrapped / unknown `--goal`.
 
@@ -800,9 +834,11 @@ integrity, and the daemon object is `null`.
   record with an unreachable endpoint refuses
   `daemon_not_recorded`, key likewise cleared (data-model.md
   DaemonRecord).
-- Corrupt audit log: plain/`--safe`/`--clear-safe` still run and
-  still enter/clear safe mode by file, but write no
-  `doctor-last.json` and append no audit event (`warnings[]`
+- Corrupt audit log: plain/`--safe`/`--clear-safe` still run;
+  plain/`--safe` still enter/write safe mode by file, but
+  `--clear-safe` cannot clear safe mode while the audit is
+  corrupt (it remains, exit 1); no form writes
+  `doctor-last.json` or appends an audit event (`warnings[]`
   names the skipped writes); `--stop-daemon`/`--retire-point`
   refuse exit 1 `integrity_failure` before acting
   (data-model.md DoctorRecord). This includes a corrupt prefix

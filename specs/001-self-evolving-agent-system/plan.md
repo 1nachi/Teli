@@ -164,7 +164,8 @@ every DB flag writer and AI `policy_revise`, persisted readiness
 (`state/readiness.json`) with failure-retains-previous semantics,
 protected Teli's checkout as a whole tree with named-safe `/proc`/`/sys`
 reads and credential-env scrubbing, classified doctor checks
-integrity vs advisory (doctor truncate-then-report), keyed daemon
+integrity vs advisory (doctor verify-then-truncate-then-report),
+keyed daemon
 ownership by backend@endpoint, defined generation copy-forward and
 pre-bootstrap policy adoption, pinned JSON error/nullability shapes,
 persisted consumed counters, ordered rollback with compensating
@@ -442,16 +443,27 @@ committed.
    no config, re-bootstrap leaves the previous
    configuration/readiness/catalog fully intact; exit 1
    `recovery_point_failed`, audited. A swap failure (decided by
-   re-reading `current`), a readiness-write failure, or a
-   safe-mode-clear failure on a catalog-change bootstrap
-   compensates the same way — swap back, restore the recorded
-   readiness/safe-mode files, remove the candidate, retain both
-   verified points, no `recovery.promoted`/`gap.closed`/
-   `bootstrap.ready` — exit 1 `hard_failure`,
-   `details.previous_retained: true`, `bootstrap.failed`
-   audited, no automatic retry; a failed compensation enters
-   safe mode and reports `previous_retained: false`
-   (data-model.md acceptance ordering). A failed re-bootstrap for
+   re-reading `current`), a readiness-write failure, a
+   safe-mode-clear failure, or a `recovery.promoted`/
+   `recovery.safe_mode_cleared`/`policy.adopted`/
+   `bootstrap.ready` append failure after the physical acts —
+   on **every** bootstrap (catalog-change, non-catalog
+   re-bootstrap, and first bootstrap alike) — compensates the
+   same way: swap back (first bootstrap: remove `current`,
+   leaving no config), restore the recorded readiness/safe-mode
+   files verbatim (absence restored as absence; an adopted
+   pre-bootstrap policy file likewise), remove the candidate,
+   retain every verified point taken, and emit no further
+   `gap.closed`/`policy.adopted`/`bootstrap.ready` (events
+   already appended stand; a `gap.closed` append failure alone
+   leaves the swap standing) — exit 1 `hard_failure`,
+   `details.previous_retained: true` on re-bootstrap and
+   `false` on first bootstrap, `bootstrap.failed` audited iff
+   the audit is appendable, no automatic retry; a failed
+   compensation (including a failed swap-back after a
+   post-selection point failure) enters safe mode and reports
+   `previous_retained: false` (data-model.md acceptance
+   ordering). A failed re-bootstrap for
    any reason likewise leaves the previous config/readiness intact (exit codes in contracts/cli.md).
    Bootstrap holds the **maintenance lock** for its whole run (below) and
    refuses while a goal is active, or while `queued`/`paused`/`blocked`
@@ -924,9 +936,11 @@ this fallback chain is the only one, everywhere). Global options
   not verifiably alive, or stale > 900 s regardless of pid liveness
   (hung owner; brief exclusive maintenance sections may legitimately
   delay the refresher — lock protocol below; heartbeat age behind a
-  verified exclusive holder record covering the goal is exempt from
-  the 900 s reclaim, cycle 4; a dead covering holder's synthesized
-  release grace likewise defers reclaim — lock protocol below), is
+  verified exclusive holder record covering the goal (recorded
+  `goal_id`, or unknown-null) is exempt from
+  the 900 s reclaim, cycle 4; a dead covering or unknown-null
+  holder's synthesized release grace likewise defers reclaim —
+  lock protocol below), is
   transitioned to
   `blocked` with `blocked_reason = interrupted` and `claim_generation`
   incremented, audited (`goal.interrupted`), and the claim proceeds — a
@@ -1022,31 +1036,39 @@ this fallback chain is the only one, everywhere). Global options
   `{schema_version, holder, last_released}` atomically after
   acquiring, where each of `holder`/`last_released` is `null` or
   `{holder_kind, operation, pid, process_start_time, goal_id,
-  acquired_at, released_at}`: `holder_kind` is exactly
-  `bootstrap|rollback|policy|routing|doctor`, `operation` is a
-  short string naming the section (e.g. `routing_swap`,
+  goal_id_unknown, acquired_at, released_at}`: `holder_kind` is
+  exactly `bootstrap|rollback|policy|routing|doctor`, `operation`
+  is a short string naming the section (e.g. `routing_swap`,
   `doctor_clear_safe`), `goal_id` is the covered goal or `null`:
   for **every** holder kind it is the `planning`/`running` goal
   active at acquisition, else `null` (routing's own goal is that
   goal; read from the live generation's DB at acquisition, and
-  `null` when no live generation/readable DB exists). No kind
-  records `null` over an active goal — doctor,
-  bootstrap, and rollback sections block that goal's refresher
-  exactly as policy/routing sections do, so they cover it too
-  (bootstrap/rollback then refuse on it inside the lock; the
-  record still covers the refresher delay their refusal caused).
-  `released_at` is `null` while held. `goal_id: null` has two
-  meanings the holder distinguishes at acquisition: **known-none**
-  (readable DB with no `planning`/`running` goal, or no live
-  generation) and **unknown** (a live generation exists but its
-  DB is unreadable or `current` unresolvable, so an active goal
-  cannot be ruled out). **Before releasing the
-  flock** the holder moves its record into `last_released` with `released_at` set and sets
-  `holder: null` — retained, not removed — except an
-  unknown-null holder, whose release clears only its own
-  `holder` field and **preserves any covering `last_released`
-  verbatim**: it must never replace a grace covering a goal it
-  could not read. **Holder-record write failure (normative)**:
+  `null` when no live generation/readable DB exists).
+  `goal_id_unknown` (bool, required on every entry) records
+  **why** `goal_id` is `null`: `true` exactly for an
+  **unknown-null** entry — a live generation exists but its DB
+  is unreadable or `current` unresolvable, so an active goal
+  cannot be ruled out — and `false` for a recorded goal and for
+  **known-none** (readable DB with no `planning`/`running` goal,
+  or no live generation). No kind that can read the active goal
+  records `null` over it — doctor, bootstrap, and rollback
+  sections block that goal's refresher exactly as policy/routing
+  sections do, so they cover it too (bootstrap/rollback then
+  refuse on it inside the lock; the record still covers the
+  refresher delay their refusal caused); the one `null` that can
+  sit over an active goal is unknown-null, and because its
+  section blocked that goal's refresher for its whole duration
+  it **covers any goal** for exemption/grace matching, exactly
+  as a covering entry covers its recorded goal.
+  `released_at` is `null` while held. **Before releasing the
+  flock** the holder moves its record into `last_released` with
+  `released_at` set and sets `holder: null` — retained, not
+  removed. An unknown-null holder's release does the same and
+  thereby **confers grace like a covering holder**: replacing
+  an earlier `last_released` extends any prior covering grace
+  (later `released_at`, and the unknown-null entry matches any
+  goal), never erases or shortens it; a known-none release
+  confers no grace. **Holder-record write failure (normative)**:
   an acquire write (including folding a pre-existing covering
   entry, below) that fails **fails the section closed before its
   body runs** — the flock is released, nothing the section would
@@ -1070,7 +1092,8 @@ this fallback chain is the only one, everywhere). Global options
   a holder that exits leaves a dead entry whose release the
   next observer synthesizes (below), and a next exclusive holder
   that does not itself cover the same goal first **folds** a
-  pre-existing covering `holder` entry into `last_released`
+  pre-existing covering or unknown-null `holder` entry into
+  `last_released`
   (`released_at` = fold time) before overwriting `holder`, so a
   failed release cannot be silently overwritten — a fold-write
   failure is an acquire failure, above. **Grace is never
@@ -1085,10 +1108,13 @@ this fallback chain is the only one, everywhere). Global options
   same goal and a later `released_at` — grace is thereby
   **extended** to the following release, never erased by it,
   however long the following section blocked the refresher.
-  A release recording `goal_id: null` replaces a covering grace
-  only when that null is known-none — no goal was active at that
-  holder's acquisition, i.e. no live owner still needs it; an
-  unknown-null release (unreadable DB) preserves it (above). **Dead holder without
+  A known-none release (`goal_id: null`,
+  `goal_id_unknown: false`) may replace a covering grace — no
+  goal was active at that holder's acquisition, i.e. no live
+  owner still needs it — and confers no grace of its own; an
+  unknown-null release replaces it only with an entry that
+  covers any goal from a later `released_at`, extending the
+  grace (above). **Dead holder without
   release (last HIGH)**: an exclusive holder that dies mid-section
   (crash/kill) never performs that release write, so its `holder`
   entry is left covering the goal while only an earlier, possibly
@@ -1099,7 +1125,10 @@ this fallback chain is the only one, everywhere). Global options
   instead of releasing. The first write-capable observer to find a
   non-null `holder` that fails pid + start-time verification (pid
   gone, or start-time mismatch = pid reuse — the same liveness
-  check as for claim owners) with a non-null `goal_id`
+  check as for claim owners) with a non-null `goal_id`, or
+  unknown-null (`goal_id: null`, `goal_id_unknown: true` — it
+  blocked a possibly-active goal's refresher for its whole
+  section, so its death must not strip the grace either),
   **synthesizes the release**: under a shared maintenance hold (the
   claimant already holds one; a stale-record clearer takes one
   briefly, so no new exclusive holder can interpose and be
@@ -1128,25 +1157,33 @@ this fallback chain is the only one, everywhere). Global options
   rename and abandons synthesis if `holder` is no longer the dead
   entry it detected (already synthesized), so concurrent
   synthesizers cannot shorten the window below 120 s from first
-  detection. A dead holder with `goal_id: null` covered no goal
-  and is simply stale (its `holder` field cleared, any covering
-  `last_released` preserved); a dead holder whose
+  detection. A dead known-none holder (`goal_id: null`,
+  `goal_id_unknown: false`) covered no goal and is simply stale
+  (its `holder` field cleared, any covering `last_released`
+  preserved, no grace conferred); a dead holder whose
   goal's owner is also dead confers no deferral (reclaim polling
   requires a live owner) and reclaim proceeds. Read-only commands
   never synthesize or clear. If the synthesis write itself fails,
-  a claimant that detected the dead covering holder still defers
+  a claimant that detected the dead covering or unknown-null
+  holder still defers
   reclaim until detection + 120 s or a post-detection beat
   (in-memory anchor, not refreshed by polling) and never reclaims
   inside that window; the record is left for the next write-capable
   observer. A new exclusive holder acquiring over a dead holder's
   entry need not synthesize first **when it records that same
-  still-active goal itself**: its live exemption — and its own
-  release or synthesized release — covers the refresher delay
+  still-active goal itself** (for a dead unknown-null entry,
+  when it records the still-active goal that entry may have
+  covered): its live exemption — and its own release or
+  synthesized release — covers the refresher delay
   continuously. When it cannot (unknown-null over an unreadable
-  DB, or a different goal), it folds the covering entry into
-  `last_released` first (write-failure rule above).
+  DB, or a different goal), it folds the covering or
+  unknown-null entry into `last_released` first (write-failure
+  rule above); the folded unknown-null entry confers grace
+  from the fold time like any synthesized release.
   Shared holders write no record. A verified live holder (pid +
-  start time match) covering a goal exempts that goal's heartbeat age from the
+  start time match) covering a goal — recorded `goal_id`, or
+  unknown-null covering any goal — exempts that goal's
+  heartbeat age from the
   900 s stale-claim reclaim for the section's duration **and
   through the release grace** recorded in `last_released`: until
   the earlier of `released_at + 120 s` and the first successful
@@ -1155,8 +1192,9 @@ this fallback chain is the only one, everywhere). Global options
   every claim path (`run` claim, `resume` claim, orphan pickup)
   applies the same deferral — the claimant reads the holder
   record inside its shared hold (so it cannot race a release
-  write), and while grace is active, the record covers the goal,
-  and the owner pid + start time verify alive, it **releases the
+  write), and while grace is active, the record covers the goal
+  (`goal_id` equal to it, or an unknown-null entry), and the
+  owner pid + start time verify alive, it **releases the
   shared hold and polls every 1 s** (re-acquiring shared and
   re-reading the record each poll, so exclusive sections are
   never blocked by the wait) until grace ends, the owner dies,
@@ -1164,9 +1202,11 @@ this fallback chain is the only one, everywhere). Global options
   reclaim proceed or the claim time out. A dead owner's record
   confers no grace. A retained record whose grace has expired is
   stale and is cleared only by a write-capable command, never
-  during an active grace window; a dead covering holder's entry
-  is synthesized into grace (above), never simply cleared while
-  it covers a goal. Doctor's per-form lock protocol (plain shared,
+  during an active grace window; a dead covering or
+  unknown-null holder's entry is synthesized into grace
+  (above), never simply cleared while it covers (or may cover)
+  a goal; a dead known-none entry is cleared as stale and
+  confers no grace. Doctor's per-form lock protocol (plain shared,
   `--safe`/`--clear-safe`/`--stop-daemon`/`--retire-point` exclusive, 120 s bounds)
   is normative in data-model.md DoctorRecord. **Lock ordering**:
   maintenance lock before daemon lock before audit lock, never the
@@ -1198,26 +1238,26 @@ this fallback chain is the only one, everywhere). Global options
   | Pause/stop flag (`pause_requested`/`stop_requested`) | maintenance shared | 30 s | yes | timeout exit 2, flag not set, **no SIGTERM**, retry | `goal.pause_requested`/`goal.stop_requested` only on successful newly-set flag |
   | Direct stop of queued/paused/blocked goal | maintenance shared + DB transaction | 30 s | yes | timeout exit 2, goal unchanged, retry | `goal.stop_requested` + `goal.stopped` |
   | Policy/mode change + AI `policy_revise` (RP + candidate generation + swap) | maintenance exclusive (brief section) | 120 s | candidate built from live generation inside the hold | timeout: operator exit 2 nothing changed; AI refused, step consumed. RP failure: abort before change, exit 1 / refused | `recovery.point_created`/`point_verified` or `point_failed`, `policy.revised` (+ `budget.override` on a budget raise) or `policy.revision_refused`, `recovery.promoted` |
-  | Bootstrap (generation + swap + RP + readiness + safe-mode clear + gap closure) | maintenance exclusive, whole run | 120 s to acquire | n/a (builds generation) | any failure leaves previous config/readiness intact (or none on first bootstrap), exit 1/2/3 per contract; catalog-change swap/readiness/safe-clear failure compensates per data-model.md | `bootstrap.*`, `recovery.point_*`, `recovery.promoted`, `recovery.safe_mode_cleared` iff cleared, `gap.closed` |
+  | Bootstrap (generation + swap + RP + readiness + safe-mode clear + gap closure) | maintenance exclusive, whole run | 120 s to acquire | n/a (builds generation) | any failure leaves previous config/readiness intact (or none on first bootstrap), exit 1/2/3 per contract; swap/readiness/safe-clear/`recovery.promoted`/`bootstrap.ready` append failure on any bootstrap path compensates per data-model.md (swap back or `current` removal, verbatim restore, candidate removed, points retained; failed compensation enters safe mode, `previous_retained: false`) | `bootstrap.*`, `recovery.point_*`, `recovery.promoted`, `recovery.safe_mode_cleared` iff cleared, `gap.closed` |
   | Routing RP section; routing swap section (+ readiness) | maintenance exclusive (brief sections) | 120 s each | yes, claim/flag recheck inside swap section | RP-section timeout: fallback aborted, goal `blocked` exit 1, old resident. Swap-section timeout: unload candidate, reload old, `blocked` exit 1 | `recovery.point_*`, `routing.fallback`/`fallback_failed`, `recovery.promoted`, `gap.closed` |
   | Rollback (candidate generation + checkout + swap + reconcile + readiness/safe-mode) | maintenance exclusive, whole run | 120 s to acquire | n/a | compensating actions per data-model.md; exit 1, safe mode if integrity in doubt | `recovery.rollback` + `recovery.promoted`, or `recovery.rollback_failed` |
   | Plain doctor (`doctor-last.json`, torn-tail truncation, stale daemon-key clear; safe-mode entry on integrity failure) | maintenance shared for checks, then release + exclusive to enter safe mode; daemon lock for map clear; audit flock for truncation/event | 120 s each | yes, under shared hold; re-resolve + recheck under exclusive | shared timeout exit 2 writing nothing; exclusive timeout exit 1, problems named, safe mode not entered, warning | `audit.tail_truncated` if any, `doctor.checked`, `recovery.safe_mode_entered` if entered |
   | Doctor `--safe` / `--clear-safe` (safe-mode file + `doctor-last.json`) | maintenance exclusive | 120 s | yes | timeout exit 2, safe mode untouched; `--clear-safe` with integrity problems exit 1, safe mode remains | `doctor.checked`, `recovery.safe_mode_entered`/`_cleared` |
   | Doctor `--stop-daemon` (daemon kill + map key clear) | maintenance exclusive, then daemon lock | 120 s | yes | active goal/external/no record exit 2, daemon untouched | `backend.daemon_stopped` |
   | Daemon record write (adapter `start()` ensuring daemon) | daemon lock (brief map read-modify-write); bootstrap already holds maintenance exclusive, run/routing take daemon lock alone | 30 s | endpoint from config snapshot | timeout: daemon may be running unrecorded — treated as external thereafter, never killed; start proceeds only if reachable, else infra failure | `backend.daemon_started` |
-  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; holder-record synthesis/clearing under a shared maintenance hold; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear or synthesize; a dead covering holder (`goal_id` non-null) is synthesized into `last_released` grace, never simply cleared; a failed clear/synthesis is an advisory, never fatal, and leaves the record for the next write-capable observer | none (doctor reports advisories in `doctor.checked`) |
+  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; holder-record synthesis/clearing under a shared maintenance hold; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear or synthesize; a dead covering holder (`goal_id` non-null) or dead unknown-null holder (`goal_id: null`, `goal_id_unknown: true`) is synthesized into `last_released` grace, never simply cleared, while a dead known-none holder (`goal_id_unknown: false`) is cleared as stale with no grace; a failed clear/synthesis is an advisory, never fatal, and leaves the record for the next write-capable observer | none (doctor reports advisories in `doctor.checked`) |
   | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | prefix verified under the flock before any truncation/append; only-torn tail truncated only by write-capable commands before first append; corrupt prefix (torn fragment or not) never truncated/appended to | the event itself; `audit.tail_truncated` for truncation |
   | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
   | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
   | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless. **Shared timeout** on the index row: the artifact file stays (orphan, hash still citable as evidence), the step ends `blocked` naming the timeout, exit 1 | evidence refs in the owning event |
   | GapRecord insert/update/close | maintenance shared, conditional owner when in-goal (bootstrap closure inside its exclusive hold) | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated`/`gap.closed` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count; closure by `gap.closed` seq; never double-counted/double-closed); doctor reports a missing index row as advisory until then. A failed `gap.closed` append leaves the gap open for the next successful swap's sweep, swap standing (data-model.md GapRecord) | `gap.recorded` / `gap.updated` / `gap.closed` |
   | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
-  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release extends that grace to its own `released_at`); a dead covering holder's release is synthesized into `last_released` (`released_at` = detection time) by the first write-capable observer under a shared hold | n/a | n/a | expired-grace record confers no exemption; cleared by next write-capable command, never during active grace; synthesis-write failure still defers that claimant's reclaim to detection + 120 s / post-detection beat; unknown-null (`goal_id: null` over an unreadable DB) release preserves a covering `last_released`; acquire-write failure fails the section closed before its body, release-write failure retries 5 s under the flock then leaves the `holder` entry for synthesis/fold (lock protocol) | none |
+  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind, with `goal_id_unknown: true` exactly when that goal was unreadable (unknown-null, covering any goal) and `false` for a recorded goal or known-none; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release — covering or unknown-null — extends that grace to its own `released_at`, while a known-none release confers no grace); a dead covering or unknown-null holder's release is synthesized into `last_released` (`released_at` = detection time) by the first write-capable observer under a shared hold | n/a | n/a | expired-grace record confers no exemption; cleared by next write-capable command, never during active grace; synthesis-write failure still defers that claimant's reclaim to detection + 120 s / post-detection beat; unknown-null release/synthesis confers grace covering any goal and extends a prior covering grace, known-none confers none; acquire-write failure fails the section closed before its body, release-write failure retries 5 s under the flock then leaves the `holder` entry for synthesis/fold (lock protocol) | none |
   | Doctor `--retire-point` (point retirement + `doctor-last.json`) | maintenance exclusive; audit flock for `recovery.point_retired`/`doctor.checked` | 120 s | yes | ineligible point/missing justification exit 2, corrupt audit exit 1 `integrity_failure`, nothing written in either case | `recovery.point_retired`, `doctor.checked` |
   | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
   | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
   | Generation id allocation (`gen-<ULID>`) | maintenance exclusive (candidate build) | section bound | n/a | collision regenerates the id; never reuses/overwrites a generation dir | `recovery.promoted.detail.generation_id` |
-  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | stale/corrupt index is advisory only; next write-capable command rebuilds it from `audit.jsonl` under the audit flock; read-only commands scan JSONL directly when the index is behind | none |
+  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | missing/corrupt/stale index is advisory only, never integrity; next write-capable command rebuilds it from `audit.jsonl` under the audit flock (doctor on a corrupt audit appends nothing and does not rebuild); read-only commands never rebuild/create/write it, scan JSONL directly, and report it only as stated (status `warnings[]` `audit_index: …`, audit stderr warning / no extra `--json` line, other read-only commands no field; exit codes unchanged) | none |
   | Routing charge reconciliation (`Goal.charge_reconciled_seq`) | maintenance shared, inside reclaim/resume-claim transaction | claim wait bound | yes | applied exactly once by seq; timeout = claim timeout, charges remain in audit for the next attempt | `routing.charge_recorded` (the source events) |
 
   **`run` eligibility + insertion are atomic (cycle 4)**: readiness
@@ -1272,6 +1312,29 @@ this fallback chain is the only one, everywhere). Global options
     advisory; the next write-capable command rebuilds it from the
     JSONL under the audit flock. Queries (`audit --goal`, status
     gap counts) must return identical results with or without it.
+    **Read-only reporting of a bad index (normative)**: a corrupt
+    index (unreadable, schema-mismatched, or
+    `indexed_through_seq` beyond the audit tail), a missing
+    index beside an existing audit log, or a stale index
+    (`indexed_through_seq` behind the tail) is **advisory only,
+    never integrity**: read-only commands (`status`, `audit`,
+    `policy show`, `mode` show, `rollback --list`, resume-list)
+    never rebuild, create, delete, or otherwise write the index
+    (its bytes — or absence — are unchanged by the read), derive
+    every reported value by scanning `audit.jsonl`/the DB
+    directly, and keep their usual exit codes. `status` reports
+    it as one `warnings[]` entry `audit_index: <text>` (never in
+    `integrity_problems[]`, exit still 0); `audit` renders the
+    JSONL scan with a stderr warning naming `audit_index` in
+    human mode and **no extra final line** in `--json` mode
+    (the torn-tail/corrupt-audit final lines remain the only
+    non-event lines, and the exit code is decided by the audit
+    chain alone); the other read-only commands report no index
+    field and are otherwise unaffected. Doctor reports it in
+    `advisories[]` (`check: audit_index`, `severity: advisory`)
+    and, being write-capable, rebuilds it under the audit flock
+    when it appends — on a corrupt audit it appends nothing, so
+    it does not rebuild then either.
   - **Shared-lock timeout outcomes** are stated per writer in the
     matrix above; the general rule: a timed-out shared write
     changes nothing, sends no signal, and the caller's stated

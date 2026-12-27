@@ -298,7 +298,9 @@ daemon-down bootstrap, claim fencing (revived stale owner executes
 nothing and its in-flight shell process group is killed),
 maintenance-lock races (bootstrap vs claim; routing vs flag writers),
 routing candidate shadow failure reloading the old model, torn-tail
-audit (read-only commands report; doctor truncate-then-reports),
+audit (read-only commands report; doctor
+verify-then-truncate-then-reports — a corrupt prefix with a torn
+fragment is never truncated),
 re-bootstrap exhaustion retaining the previous ready configuration.
 
 ## Explicitly not validated in v1

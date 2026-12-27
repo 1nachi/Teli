@@ -17,7 +17,9 @@ individual map entries carry no version of their own), safe-mode
 record (`StateIdentityRecord.schema_version`), maintenance-holder
 record (`MaintenanceHolderRecord.schema_version`), resume-jump
 counter (`ResumeJumpCounter.schema_version`), pidfile
-(`PidfileRecord.schema_version`),
+(`PidfileRecord.schema_version`), the legacy-unknown catalog
+marker (`LegacyCatalogManifest.schema_version` — generation
+carry-over below),
 model-lock registry (`ModelLock.schema_version`), and every catalog
 file — catalog files are wrapper objects, e.g. `models.json` is
 `{schema_version, models[]}`, likewise `presets[]`/`profiles[]`/
@@ -732,7 +734,8 @@ maintenance holder record (plan.md lock protocol) names a live
 exclusive holder (pid + start time verified) whose section covers
 this goal (every holder kind — routing, policy, doctor,
 bootstrap, rollback — records the goal active at acquisition as
-its `goal_id`, plan.md lock protocol), the goal is not
+its `goal_id`, or an unknown-null entry covers any goal, below;
+plan.md lock protocol), the goal is not
 reclaimed however old the heartbeat is while that holder verifies.
 A holder that **dies without releasing** (crash mid-section; the
 flock frees only at process death and no release write happens) does
@@ -740,7 +743,9 @@ not end that exemption at detection: the first write-capable
 observer (a claimant inside its shared maintenance hold, or a
 stale-record clearer under a shared hold) that finds the `holder`
 entry failing pid + start-time verification (pid gone or start-time
-mismatch) with a non-null `goal_id` **synthesizes its release** —
+mismatch) with a non-null `goal_id`, or with `goal_id: null` and
+`goal_id_unknown: true` (unknown-null, below), **synthesizes its
+release** —
 atomically moves it into `last_released` with `released_at` = the
 detection time and sets `holder: null` (plan.md lock protocol) — and
 ordinary release grace (below) runs from that synthesized
@@ -749,17 +754,21 @@ ordinary release grace (below) runs from that synthesized
 `released_at + 120 s` and the first refresher beat after it, the
 refresher having been unblocked when the flock freed at death); if
 the refresher never beats (hung owner) reclaim proceeds at grace
-expiry, delayed by at most that 120 s. A dead holder with
-`goal_id: null` covered no goal and is simply stale: the next
-write-capable command clears the `holder` field only and
-**preserves `last_released`** (a covering grace there is never
-deleted by clearing a null holder); a dead owner gets no
-deferral; read-only commands never synthesize or clear. **Holder-release
+expiry, delayed by at most that 120 s. A dead **known-none**
+holder (`goal_id: null`, `goal_id_unknown: false` — a readable DB
+with no active goal, or no live generation, at acquisition)
+covered no goal and is simply stale: the next write-capable
+command clears the `holder` field only and **preserves
+`last_released`** (a covering grace there is never deleted by
+clearing a known-none holder), and it confers no grace; a dead
+owner gets no deferral; read-only commands never synthesize or
+clear. **Holder-release
 grace (cycle 5; record shape cycle 6)**: the holder record
 (`{schema_version, holder, last_released}`, each entry carrying
 `holder_kind`/`operation`/`pid`/`process_start_time`/`goal_id`
-(nullable)/`acquired_at`/`released_at` for **every** exclusive
-holder kind — plan.md lock protocol) is **retained after
+(nullable)/`goal_id_unknown` (bool)/`acquired_at`/`released_at`
+for **every** exclusive holder kind — plan.md lock protocol) is
+**retained after
 release** (live or synthesized, above) in `last_released` with
 `released_at` set, a following
 holder never overwrites an active grace on acquire, and its own
@@ -767,14 +776,22 @@ release — recording that same still-active goal with a later
 `released_at` — extends the grace rather than replacing it with
 an uncovered entry, so grace cannot be lost to a following
 exclusive section (doctor included). A holder whose
-`goal_id: null` means **unknown** — a live generation exists but
-its DB was unreadable (or `current` unresolvable) at acquisition,
-so an active goal cannot be ruled out — likewise never replaces
-a covering `last_released` on release: it clears only its own
-`holder` field and preserves the prior grace verbatim, because
-the goal that grace covers may be the very goal it could not
-read (plan.md lock protocol, where acquire/release write failure
-is also specified); the exemption
+`goal_id: null` means **unknown** (`goal_id_unknown: true` in the
+record, distinguishing it from known-none `goal_id: null` with
+`goal_id_unknown: false`) — a live generation exists but its DB
+was unreadable (or `current` unresolvable) at acquisition, so an
+active goal cannot be ruled out — blocked that goal's refresher
+for its whole section exactly as a covering holder does, so it
+**covers any goal** for exemption/grace matching and its release
+confers grace like a covering holder's: it moves into
+`last_released` with `released_at` set, replacing any earlier
+entry, whose grace it thereby extends (its `released_at` is
+later and an unknown-null entry matches any goal, so a prior
+covering grace is extended, never erased or shortened). A dead
+unknown-null holder likewise gets a synthesized release into
+`last_released` (above), never a bare stale clear; a known-none
+holder confers no grace (plan.md lock protocol, where
+acquire/release write failure is also specified); the exemption
 extends past the (latest) release instant — heartbeat age is exempt until
 the earlier of `released_at + 120 s` and the first successful
 refresher beat after release (`claim_heartbeat_at >
@@ -784,7 +801,8 @@ live owner for the section's own delay. The reclaim check reads
 the holder record **inside its shared maintenance hold** (so it
 cannot race the holder's release write, which happens before the
 exclusive flock is dropped) and **defers** reclaim while grace is
-active, the record covers this goal, and the owner pid +
+active, the record covers this goal (`goal_id` equal to it, or
+an unknown-null entry, which covers any goal), and the owner pid +
 start time verify alive: the claimant releases the shared hold
 and polls every 1 s under the claim wait bound (shared reclaim
 polling, plan.md) instead of transitioning the goal; a dead owner
@@ -924,7 +942,12 @@ present / a gap closes), and `policy.adopted` (after
 `recovery.promoted`, before `bootstrap.ready`, first bootstrap
 only — it therefore never intervenes in a catalog-change
 bootstrap, which requires a live generation); no other event
-intervenes. Routing gap closure likewise follows
+intervenes. On a bootstrap append failure after
+`recovery.promoted` was appended (acceptance ordering
+compensation), `bootstrap.failed` replaces `bootstrap.ready`
+after whatever intervening events were already appended; those
+events stand and no event follows `bootstrap.failed` in that
+run. Routing gap closure likewise follows
 `routing.fallback` + `recovery.promoted` (GapRecord lifecycle).
 Rollback: `recovery.rollback` → `recovery.promoted`). A material
 event describing an act is appended (and fsynced) before the act
@@ -1473,7 +1496,12 @@ fails, bootstrap rolls the `current` swap back (first bootstrap:
 no config remains; re-bootstrap: the previous
 generation/readiness is intact, and a verified pre-change point
 is retained); either way it exits 1, audited
-(`recovery.point_failed` + `bootstrap.failed`). **Re-bootstrap
+(`recovery.point_failed` + `bootstrap.failed`, each iff the
+audit is appendable). If that swap-back (or the candidate
+removal after a pre-change point failure) itself fails, the
+failed-compensation rule in acceptance ordering below applies:
+safe mode entered, `previous_retained: false`, exit 1
+`recovery_point_failed`. **Re-bootstrap
 allocates the next `S<n>`** by the same scan (two ids on a
 catalog change: pre-change first, then post-selection); no point
 is ever recreated or overwritten.
@@ -1582,8 +1610,70 @@ point never records a hoped-for acceptance, and nothing is
   catalog-manifest copy) and candidate-checked, then — on a
   catalog change only — the pre-change point (catalog-change
   bullet below), swap, then the post-selection point records
-  `acceptance {kind: shadow_evaluation, passed: true}`; audit
-  order per AuditEvent / the catalog-change bullet.
+  `acceptance {kind: shadow_evaluation, passed: true}`, then
+  readiness write, safe-mode clear, `recovery.promoted`,
+  `recovery.safe_mode_cleared` iff cleared, the `gap.closed`
+  sweep, `policy.adopted` on a first bootstrap adopting a
+  pre-bootstrap policy, and `bootstrap.ready`; audit order per
+  AuditEvent / the catalog-change bullet. **Swap / readiness /
+  safe-clear / append failure compensation (normative, every
+  bootstrap — catalog-change, non-catalog re-bootstrap, and
+  first bootstrap alike)**: the previous `readiness.json` and
+  `safe-mode.json` contents (or their absence) and, on a first
+  bootstrap, any pre-bootstrap `state/policy.json` are recorded
+  before the swap. A swap failure is decided by re-reading
+  `current`: if it still names the previous generation (or, on
+  a first bootstrap, no generation), nothing live changed and
+  the candidate generation is removed; if the rename landed
+  but its fsync failed, it is a post-swap failure and
+  compensates as below. A readiness-write failure, a
+  safe-mode-clear failure after the readiness write, or an
+  append failure for `recovery.promoted`,
+  `recovery.safe_mode_cleared`, `policy.adopted`, or
+  `bootstrap.ready` after the physical acts they record
+  (swap, post-selection point, readiness write, safe-mode
+  clear, and any gap closures already appended) likewise
+  compensates: swap `current` back to the previous generation
+  (first bootstrap: remove `current`, leaving no config),
+  restore the recorded readiness/safe-mode files verbatim
+  (restoring absence where a file was absent; a pre-bootstrap
+  policy file removed by adoption is likewise restored
+  verbatim, and is not removed at all if the `policy.adopted`
+  append itself failed), remove the candidate generation, and
+  retain every verified point already taken (pre-change and/or
+  post-selection; ids never reused). Events already appended
+  stand and are never rewritten — a `recovery.promoted`,
+  `recovery.safe_mode_cleared`, `gap.closed`, or
+  `policy.adopted` already in the chain before a later append
+  failure is not retracted, and gaps already closed by the
+  sweep stay closed (GapRecord lifecycle); no further
+  `gap.closed`/`policy.adopted`/`bootstrap.ready` is emitted
+  after the failure is detected. (A `gap.closed` append
+  failure alone is the stated exception: the swap stands,
+  GapRecord lifecycle.) Every such failure exits 1
+  `hard_failure` with `details.previous_retained: true` when a
+  previous live generation was retained/restored and `false`
+  on a first bootstrap (no previous configuration exists to
+  retain; no config remains), audits `bootstrap.failed` with
+  the same `previous_retained` value iff the audit is
+  appendable (an only-torn fragment left by the failed append
+  is handled by the usual verify-then-truncate rule before
+  that append; a corrupt audit is never appended to), and
+  there is no automatic retry — the operator re-runs
+  bootstrap, allocating fresh point ids. If a compensating
+  action itself fails (swap-back/`current` removal, verbatim
+  restore, or candidate removal), safe mode is entered
+  (`entered_by: bootstrap`, `recovery.safe_mode_entered`
+  audited if the audit is appendable; if that safe-mode write
+  itself fails, the report names it), the report states
+  integrity is in doubt, and the exit is 1 `hard_failure` with
+  `details.previous_retained: false`. The same
+  failed-compensation rule applies when the swap-back after a
+  post-selection point failure (exit 1
+  `recovery_point_failed`, below) or the candidate removal
+  after a pre-change point failure itself fails: safe mode
+  entered as above and `previous_retained: false`, the point
+  failure keeping its `recovery_point_failed` code.
 - **Routing fallback**: the pre-switch point is created after
   candidate validation + acquire verification and records
   `acceptance {kind: routing_candidate_validation, passed:
@@ -1637,34 +1727,21 @@ point never records a hoped-for acceptance, and nothing is
   usual (exit 1 `recovery_point_failed`, same audit pair, live
   generation still on the old catalog) and the verified
   pre-change point is **retained** — never deleted, retired, or
-  reused; a retry allocates fresh ids for both points. **Swap /
-  readiness-write / safe-mode-clear failure (normative)**: the
-  previous `readiness.json` and `safe-mode.json` contents are
-  recorded before the swap. A swap failure at (4) is decided by
-  re-reading `current`: if it still names the previous
-  generation, nothing live changed (previous
-  config/readiness/catalog/safe mode intact, candidate temp
-  generation removed, verified pre-change point retained, no
-  `recovery.promoted`/`bootstrap.ready`/`gap.closed`); if the
-  rename landed but its fsync failed, it is a post-swap failure
-  and compensates as below. A readiness-write failure at (6), or
-  a safe-mode-clear failure after the readiness write, likewise
-  compensates: swap `current` back to the previous generation,
-  restore the recorded readiness/safe-mode files verbatim,
-  remove the candidate generation, and retain both verified
-  points (the post-selection point remains a valid rollback
-  target; its id is never reused). Every such failure exits 1
-  `hard_failure` with `details.previous_retained: true`, audits
-  `bootstrap.failed` (`previous_retained: true`), and emits no
-  `recovery.promoted`, `recovery.safe_mode_cleared`, `gap.closed`,
-  or `bootstrap.ready`; there is no automatic retry — the
-  operator re-runs bootstrap, which is still a catalog change
-  (the live copy still differs) and allocates fresh point ids.
-  If a compensating action itself fails, safe mode is entered
-  (`entered_by: bootstrap`, `recovery.safe_mode_entered` audited
-  if the audit is appendable), the report states integrity is in
-  doubt, and the exit is 1 `hard_failure` with
-  `details.previous_retained: false`. Audit order for a
+  reused; a retry allocates fresh ids for both points. A swap
+  failure at (4), a readiness-write or safe-mode-clear failure
+  at (6), or a `recovery.promoted`/`recovery.safe_mode_cleared`/
+  `bootstrap.ready` append failure at (7) compensates under
+  the generalized bootstrap compensation rule above (swap
+  back, recorded readiness/safe-mode restored verbatim,
+  candidate removed, both verified points retained — the
+  post-selection point remains a valid rollback target — exit
+  1 `hard_failure`, `details.previous_retained: true`,
+  `bootstrap.failed` audited iff appendable, no automatic
+  retry; a failed compensation enters safe mode with
+  `previous_retained: false`); events already appended before
+  the failure stand, and no `bootstrap.ready` follows it. The
+  operator's re-run is still a catalog change (the live copy
+  still differs) and allocates fresh point ids. Audit order for a
   catalog-change bootstrap is the relative order stated in
   AuditEvent — `bootstrap.started` → rejections/
   `bootstrap.selected` → `bootstrap.shadow_evaluation` →
@@ -2082,11 +2159,14 @@ live-only checks plus its writes.
 corrupt non-tail line / hash mismatch is an integrity problem,
 but the audit log is also doctor's own recording medium, so the
 writes are defined exactly. Plain `doctor`, `--safe`, and
-`--clear-safe` still run their checks and still write/clear
-`safe-mode.json` by the usual rules (**safe-mode entry still
-happens** on the integrity failure — the overlay is a file, and
-failing closed must not depend on the corrupt medium), but they
-write **no `doctor-last.json`** and append **no audit event**
+`--clear-safe` still run their checks; plain/`--safe` still
+write `safe-mode.json` (**safe-mode entry still happens** on
+the integrity failure — the overlay is a file, and failing
+closed must not depend on the corrupt medium), but
+`--clear-safe` **cannot clear safe mode while the audit is
+corrupt** (the corruption is itself an integrity problem, so
+safe mode remains), and no form
+writes `doctor-last.json` or appends an audit event
 (no `doctor.checked`, no `recovery.safe_mode_entered`/`_cleared`):
 appending to a corrupt chain would extend the corruption, and a
 `doctor-last.json` claiming a checked state the audit cannot
@@ -2195,12 +2275,13 @@ protocols are normative where stated and are not restated here.
 `schema_version`, `holder`, `last_released`, where each of
 `holder`/`last_released` is `null` or an entry
 `{holder_kind, operation, pid, process_start_time, goal_id,
-acquired_at, released_at}` cited as
+goal_id_unknown, acquired_at, released_at}` cited as
 `MaintenanceHolderRecord.holder.holder_kind`,
 `MaintenanceHolderRecord.holder.operation`,
 `MaintenanceHolderRecord.holder.pid`,
 `MaintenanceHolderRecord.holder.process_start_time`,
 `MaintenanceHolderRecord.holder.goal_id`,
+`MaintenanceHolderRecord.holder.goal_id_unknown`,
 `MaintenanceHolderRecord.holder.acquired_at`,
 `MaintenanceHolderRecord.holder.released_at`, and likewise
 `MaintenanceHolderRecord.last_released.holder_kind`,
@@ -2208,10 +2289,14 @@ acquired_at, released_at}` cited as
 `MaintenanceHolderRecord.last_released.pid`,
 `MaintenanceHolderRecord.last_released.process_start_time`,
 `MaintenanceHolderRecord.last_released.goal_id`,
+`MaintenanceHolderRecord.last_released.goal_id_unknown`,
 `MaintenanceHolderRecord.last_released.acquired_at`,
 `MaintenanceHolderRecord.last_released.released_at`
-(`holder_kind` closed enum and `goal_id`/`released_at`
-nullability: plan.md lock protocol). **StateIdentityRecord**
+(`holder_kind` closed enum, `goal_id`/`released_at`
+nullability, and `goal_id_unknown` — `true` exactly when
+`goal_id` is `null` because the active goal was unreadable at
+acquisition, `false` for a recorded goal and for known-none:
+plan.md lock protocol). **StateIdentityRecord**
 (`state/state-id.json`): `schema_version`, `state_id`,
 `incarnation_id` (hex, or `null` exactly on a recovery rewrite),
 `created_at`, `recovered` (`true` only on a recovery rewrite,
@@ -2252,8 +2337,11 @@ bootstrap and every successful routing swap runs the sweep, so
 a closure missed by an earlier failure is retried by the next
 swap. Bootstrap closes after `recovery.promoted` (and after any
 `recovery.safe_mode_cleared`), before `bootstrap.ready`, inside
-its exclusive hold — a bootstrap that fails or rolls its swap
-back closes nothing. Routing closes after `routing.fallback` +
+its exclusive hold — a bootstrap that fails before the sweep
+closes nothing; closures already appended before a later
+`bootstrap.ready` append failure stand and are not reopened
+when that failure's compensation rolls the swap back
+(acceptance ordering). Routing closes after `routing.fallback` +
 `recovery.promoted`, before the goal continues. Per gap, in
 `detected_at` order: append `gap.closed` `{gap_id, capability,
 cause, dedup_key, preset_id, closed_by}` (material, fsynced;
