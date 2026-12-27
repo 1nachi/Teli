@@ -730,15 +730,33 @@ exclusive holder (pid + start time verified) whose section covers
 this goal (every holder kind — routing, policy, doctor,
 bootstrap, rollback — records the goal active at acquisition as
 its `goal_id`, plan.md lock protocol), the goal is not
-reclaimed however old the heartbeat is while that holder verifies;
-a dead holder's record is stale, confers no exemption, and is cleared
-by the next write-capable command. **Holder-release grace (cycle
-5; record shape cycle 6)**: the holder record
+reclaimed however old the heartbeat is while that holder verifies.
+A holder that **dies without releasing** (crash mid-section; the
+flock frees only at process death and no release write happens) does
+not end that exemption at detection: the first write-capable
+observer (a claimant inside its shared maintenance hold, or a
+stale-record clearer under a shared hold) that finds the `holder`
+entry failing pid + start-time verification (pid gone or start-time
+mismatch) with a non-null `goal_id` **synthesizes its release** —
+atomically moves it into `last_released` with `released_at` = the
+detection time and sets `holder: null` (plan.md lock protocol) — and
+ordinary release grace (below) runs from that synthesized
+`released_at`, so a live owner blocked behind the dead holder for
+> 900 s is not reclaimable until grace ends (the earlier of
+`released_at + 120 s` and the first refresher beat after it, the
+refresher having been unblocked when the flock freed at death); if
+the refresher never beats (hung owner) reclaim proceeds at grace
+expiry, delayed by at most that 120 s. A dead holder with
+`goal_id: null` covered no goal, is simply stale, and is cleared by
+the next write-capable command; a dead owner gets no deferral;
+read-only commands never synthesize or clear. **Holder-release
+grace (cycle 5; record shape cycle 6)**: the holder record
 (`{schema_version, holder, last_released}`, each entry carrying
 `holder_kind`/`operation`/`pid`/`process_start_time`/`goal_id`
 (nullable)/`acquired_at`/`released_at` for **every** exclusive
 holder kind — plan.md lock protocol) is **retained after
-release** in `last_released` with `released_at` set, a following
+release** (live or synthesized, above) in `last_released` with
+`released_at` set, a following
 holder never overwrites an active grace on acquire, and its own
 release — recording that same still-active goal with a later
 `released_at` — extends the grace rather than replacing it with

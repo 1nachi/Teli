@@ -388,7 +388,10 @@ blocking step.
   goals require explicit `teli resume`. A stale claim
   (owner dead; or heartbeat > 120 s with owner pid not verifiably
   alive; or heartbeat > 900 s regardless — plan.md) is reclaimed to
-  `blocked`/`interrupted` on claim attempt. While a maintenance
+  `blocked`/`interrupted` on claim attempt, except that heartbeat
+  age behind a verified exclusive holder, its release grace, or a
+  dead covering holder's synthesized release grace is
+  exempt/deferred (plan.md lock protocol). While a maintenance
   operation holds the lock, claim attempts wait up to 30 minutes, then
   exit 2 (goal remains queued). Claim loss mid-action kills the
   in-flight shell process group immediately (plan.md claim fencing).

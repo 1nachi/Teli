@@ -905,7 +905,9 @@ this fallback chain is the only one, everywhere). Global options
   (hung owner; brief exclusive maintenance sections may legitimately
   delay the refresher — lock protocol below; heartbeat age behind a
   verified exclusive holder record covering the goal is exempt from
-  the 900 s reclaim, cycle 4), is transitioned to
+  the 900 s reclaim, cycle 4; a dead covering holder's synthesized
+  release grace likewise defers reclaim — lock protocol below), is
+  transitioned to
   `blocked` with `blocked_reason = interrupted` and `claim_generation`
   incremented, audited (`goal.interrupted`), and the claim proceeds — a
   killed control process never wedges the queue. The operator
@@ -1029,9 +1031,61 @@ this fallback chain is the only one, everywhere). Global options
   however long the following section blocked the refresher.
   A release recording `goal_id: null` replaces a covering grace
   only when no goal was active at that holder's acquisition,
-  i.e. no live owner still needs it. Shared holders write no
-  record. A verified live holder (pid + start time match)
-  covering a goal exempts that goal's heartbeat age from the
+  i.e. no live owner still needs it. **Dead holder without
+  release (last HIGH)**: an exclusive holder that dies mid-section
+  (crash/kill) never performs that release write, so its `holder`
+  entry is left covering the goal while only an earlier, possibly
+  expired, grace sits in `last_released` — yet the section blocked
+  the refresher until death (the flock frees only when the process
+  dies), so a live owner blocked behind it for > 900 s must not
+  become reclaimable merely because the covering holder died
+  instead of releasing. The first write-capable observer to find a
+  non-null `holder` that fails pid + start-time verification (pid
+  gone, or start-time mismatch = pid reuse — the same liveness
+  check as for claim owners) with a non-null `goal_id`
+  **synthesizes the release**: under a shared maintenance hold (the
+  claimant already holds one; a stale-record clearer takes one
+  briefly, so no new exclusive holder can interpose and be
+  clobbered) it atomically moves that entry into `last_released`
+  with `released_at` = the detection time and sets `holder: null`,
+  exactly as a live release would, except the timestamp is
+  detection, not death (death time is unknowable, somewhere in
+  `[acquired_at, detection]`; detection is when the exemption
+  would otherwise vanish, so grace runs from there). Ordinary
+  release grace then applies unchanged: heartbeat age is exempt
+  until the earlier of `released_at + 120 s` and the first
+  refresher beat after it (`claim_heartbeat_at > released_at` —
+  the refresher, unblocked when the flock freed at death, normally
+  beats within one 10 s interval and ends grace with a fresh
+  heartbeat); reclaim polling below defers while that grace is
+  active and the owner verifies alive, and if the refresher never
+  beats (hung owner) or the owner dies, grace expiry/death lets
+  reclaim proceed normally — synthesis delays a hung owner's
+  reclaim by at most the 120 s grace, never wedges it. The
+  synthesized entry replaces any earlier `last_released` (its
+  `released_at` is later, so grace is extended, never shortened,
+  exactly as a following holder's live release extends it), and
+  the dead entry is thereafter an ordinary retained grace record:
+  cleared only after grace expiry, never during grace. A
+  synthesizer re-reads the record immediately before the atomic
+  rename and abandons synthesis if `holder` is no longer the dead
+  entry it detected (already synthesized), so concurrent
+  synthesizers cannot shorten the window below 120 s from first
+  detection. A dead holder with `goal_id: null` covered no goal
+  and is simply stale (cleared as before); a dead holder whose
+  goal's owner is also dead confers no deferral (reclaim polling
+  requires a live owner) and reclaim proceeds. Read-only commands
+  never synthesize or clear. If the synthesis write itself fails,
+  a claimant that detected the dead covering holder still defers
+  reclaim until detection + 120 s or a post-detection beat
+  (in-memory anchor, not refreshed by polling) and never reclaims
+  inside that window; the record is left for the next write-capable
+  observer. A new exclusive holder acquiring over a dead holder's
+  entry need not synthesize first: it records the still-active
+  goal itself, so its live exemption — and its own release or
+  synthesized release — covers the refresher delay continuously.
+  Shared holders write no record. A verified live holder (pid +
+  start time match) covering a goal exempts that goal's heartbeat age from the
   900 s stale-claim reclaim for the section's duration **and
   through the release grace** recorded in `last_released`: until
   the earlier of `released_at + 120 s` and the first successful
@@ -1047,10 +1101,11 @@ this fallback chain is the only one, everywhere). Global options
   never blocked by the wait) until grace ends, the owner dies,
   or the claim wait bound (30 minutes) expires; only then does
   reclaim proceed or the claim time out. A dead owner's record
-  confers no grace; a retained record whose grace has expired
-  (or whose owner is dead and which no live section owns) is
+  confers no grace. A retained record whose grace has expired is
   stale and is cleared only by a write-capable command, never
-  during an active grace window. Doctor's per-form lock protocol (plain shared,
+  during an active grace window; a dead covering holder's entry
+  is synthesized into grace (above), never simply cleared while
+  it covers a goal. Doctor's per-form lock protocol (plain shared,
   `--safe`/`--clear-safe`/`--stop-daemon`/`--retire-point` exclusive, 120 s bounds)
   is normative in data-model.md DoctorRecord. **Lock ordering**:
   maintenance lock before daemon lock before audit lock, never the
@@ -1089,14 +1144,14 @@ this fallback chain is the only one, everywhere). Global options
   | Doctor `--safe` / `--clear-safe` (safe-mode file + `doctor-last.json`) | maintenance exclusive | 120 s | yes | timeout exit 2, safe mode untouched; `--clear-safe` with integrity problems exit 1, safe mode remains | `doctor.checked`, `recovery.safe_mode_entered`/`_cleared` |
   | Doctor `--stop-daemon` (daemon kill + map key clear) | maintenance exclusive, then daemon lock | 120 s | yes | active goal/external/no record exit 2, daemon untouched | `backend.daemon_stopped` |
   | Daemon record write (adapter `start()` ensuring daemon) | daemon lock (brief map read-modify-write); bootstrap already holds maintenance exclusive, run/routing take daemon lock alone | 30 s | endpoint from config snapshot | timeout: daemon may be running unrecorded — treated as external thereafter, never killed; start proceeds only if reachable, else infra failure | `backend.daemon_started` |
-  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear; a failed clear is an advisory, never fatal | none (doctor reports advisories in `doctor.checked`) |
+  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; holder-record synthesis/clearing under a shared maintenance hold; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear or synthesize; a dead covering holder (`goal_id` non-null) is synthesized into `last_released` grace, never simply cleared; a failed clear/synthesis is an advisory, never fatal, and leaves the record for the next write-capable observer | none (doctor reports advisories in `doctor.checked`) |
   | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | prefix verified under the flock before any truncation/append; only-torn tail truncated only by write-capable commands before first append; corrupt prefix (torn fragment or not) never truncated/appended to | the event itself; `audit.tail_truncated` for truncation |
   | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
   | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
   | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless. **Shared timeout** on the index row: the artifact file stays (orphan, hash still citable as evidence), the step ends `blocked` naming the timeout, exit 1 | evidence refs in the owning event |
   | GapRecord insert/update | maintenance shared, conditional owner when in-goal | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count, never double-counted); doctor reports a missing index row as advisory until then | `gap.recorded` / `gap.updated` |
   | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
-  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release extends that grace to its own `released_at`) | n/a | n/a | stale/expired-grace record confers no exemption; cleared by next write-capable command, never during active grace | none |
+  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release extends that grace to its own `released_at`); a dead covering holder's release is synthesized into `last_released` (`released_at` = detection time) by the first write-capable observer under a shared hold | n/a | n/a | expired-grace record confers no exemption; cleared by next write-capable command, never during active grace; synthesis-write failure still defers that claimant's reclaim to detection + 120 s / post-detection beat | none |
   | Doctor `--retire-point` (point retirement + `doctor-last.json`) | maintenance exclusive; audit flock for `recovery.point_retired`/`doctor.checked` | 120 s | yes | ineligible point/missing justification exit 2, corrupt audit exit 1 `integrity_failure`, nothing written in either case | `recovery.point_retired`, `doctor.checked` |
   | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
   | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
