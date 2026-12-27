@@ -727,8 +727,9 @@ that heartbeat age accrued behind a **verified exclusive maintenance
 section is exempt from the 900 s reclaim** (cycle 4): if the
 maintenance holder record (plan.md lock protocol) names a live
 exclusive holder (pid + start time verified) whose section covers
-this goal (routing holder is the goal's owner, or a policy section
-recorded the goal as active at acquisition), the goal is not
+this goal (every holder kind — routing, policy, doctor,
+bootstrap, rollback — records the goal active at acquisition as
+its `goal_id`, plan.md lock protocol), the goal is not
 reclaimed however old the heartbeat is while that holder verifies;
 a dead holder's record is stale, confers no exemption, and is cleared
 by the next write-capable command. **Holder-release grace (cycle
@@ -738,8 +739,12 @@ by the next write-capable command. **Holder-release grace (cycle
 (nullable)/`acquired_at`/`released_at` for **every** exclusive
 holder kind — plan.md lock protocol) is **retained after
 release** in `last_released` with `released_at` set, a following
-holder never overwrites an active grace, and the exemption
-extends past the release instant — heartbeat age is exempt until
+holder never overwrites an active grace on acquire, and its own
+release — recording that same still-active goal with a later
+`released_at` — extends the grace rather than replacing it with
+an uncovered entry, so grace cannot be lost to a following
+exclusive section (doctor included); the exemption
+extends past the (latest) release instant — heartbeat age is exempt until
 the earlier of `released_at + 120 s` and the first successful
 refresher beat after release (`claim_heartbeat_at >
 released_at`) — because the refresher may need a beat to land
@@ -871,8 +876,11 @@ flock and is the only ordering; within one operation the event
 sequence is the one stated for that flow (policy: RecoveryPoint
 acceptance sequence; routing: plan.md; doctor: DoctorRecord;
 bootstrap: `bootstrap.started` → rejections/`bootstrap.selected`
-→ `bootstrap.shadow_evaluation` → `recovery.point_created` →
-`recovery.point_verified` → `recovery.promoted` →
+→ `bootstrap.shadow_evaluation` → (catalog change only:
+`recovery.point_created` → `recovery.point_verified` for the
+pre-change point, before the swap) → `recovery.point_created` →
+`recovery.point_verified` (post-selection point, after the swap)
+→ `recovery.promoted` →
 (`policy.adopted` when a pre-bootstrap policy was adopted) →
 `bootstrap.ready`/`bootstrap.safe_limited`/`bootstrap.failed`;
 rollback: `recovery.rollback` → `recovery.promoted`). A material
@@ -903,7 +911,16 @@ any other serialisation is a different (invalid) chain.
 Append-only; hash chain makes truncation/tampering detectable.
 **Torn tail**: a torn/partial last line (crash mid-append) is truncated
 **only by a write-capable command**, under the audit flock, before its
-first append; the truncating writer then appends `audit.tail_truncated`
+first append — and **only after verification**: still under the
+flock, the writer first verifies the complete-line prefix
+(seq + hash chain, read-only) before truncating or appending
+anything. If any complete line is corrupt (unparseable non-tail
+line or hash mismatch), the log is corrupt even if a torn
+fragment also trails it: corrupt-audit rules win, nothing is
+truncated (the fragment is left in place for manual repair)
+and nothing is appended. Only when the prefix verifies and the
+sole defect is the torn final fragment does the writer truncate
+it; the truncating writer then appends `audit.tail_truncated`
 recording `truncated_bytes` and `lost_seq_range`
 (`[first_lost_seq, last_lost_seq]` when the torn fragment's seq is
 parseable, else `[last_valid_seq + 1, null]`); **seq is then reused**:
@@ -912,15 +929,16 @@ itself takes that seq), so the chain has no gap and the lost range is
 on record. **Write-capable commands are exactly** (closed enumeration,
 cycle 3): `bootstrap`, `run`, `resume <id>`, `pause`, `stop`,
 `mode <MODE>` (set), `policy set`, `rollback` (without `--list`), and
-`doctor` (every form — plain `doctor` is write-capable: it truncates a
-torn tail first, then checks, writes `doctor-last.json`, and appends
-`doctor.checked`; see DoctorRecord). The AI `policy_revise` action is
-likewise a write-capable internal writer. **Read-only commands** —
+`doctor` (every form — plain `doctor` is write-capable: it verifies
+the chain, truncates an only-torn tail first, then checks, writes
+`doctor-last.json`, and appends `doctor.checked`; see
+DoctorRecord). The AI `policy_revise` action is likewise a write-capable internal writer. **Read-only commands** —
 `status`, `audit`, `policy show`, `mode` (show), `rollback --list`,
 `resume` (no ID, list) — never truncate and never append: `audit`
 reports the torn tail as a warning and renders the valid prefix;
 `status` reports it in its output. A corrupt non-tail line is a hard
-integrity error (doctor names it; no command truncates it away).
+integrity error (doctor names it; no command truncates it — or a
+torn fragment trailing it — away).
 Material events fsync before the action they describe proceeds. Appends
 from concurrent CLI invocations are serialised by an exclusive `flock`
 on `state/audit.lock`: read tail (`seq`, `prev_hash`) + append + fsync-if-
@@ -1373,15 +1391,21 @@ and remain citable evidence).
 dir** is `S0` (allocator above, scoped to its `state_id`; if a burned reservation from a failed attempt
 exists, the first successful point is `S<n>` with n > 0 and no `S0`
 ever appears — ids are never reused to fill the gap). Bootstrap's
-point is taken after config+policy are written to a new generation,
-`current` is swapped, and shadow evaluation has already passed
-(plan.md Bootstrap), following the creation order above. If point
-creation fails, bootstrap rolls the `current` swap back (first
-bootstrap: no config remains; re-bootstrap: the previous
-generation/readiness is intact), exits 1, audited
+post-selection point is taken after config+policy are written to a
+new generation, `current` is swapped, and shadow evaluation has
+already passed (plan.md Bootstrap), following the creation order
+above; a catalog-change pre-change point, when one is due, is
+taken before that swap and after shadow + candidate check
+(acceptance ordering below). If the pre-change point fails,
+bootstrap aborts before the swap; if the post-selection point
+fails, bootstrap rolls the `current` swap back (first bootstrap:
+no config remains; re-bootstrap: the previous
+generation/readiness is intact, and a verified pre-change point
+is retained); either way it exits 1, audited
 (`recovery.point_failed` + `bootstrap.failed`). **Re-bootstrap
-allocates the next `S<n>`** by the same scan; no point is ever
-recreated or overwritten.
+allocates the next `S<n>`** by the same scan (two ids on a
+catalog change: pre-change first, then post-selection); no point
+is ever recreated or overwritten.
 A recovery point created *before* a change (policy set, mode set, routing
 fallback, catalog-affecting change) snapshots the pre-change live state;
 bootstrap's point snapshots the post-bootstrap known-good state;
@@ -1484,9 +1508,11 @@ point never records a hoped-for acceptance, and nothing is
   `policy.revision_refused`, exit 1 / refused).
 - **Bootstrap**: shadow-evaluation probe set passes on the
   selected preset/backend, candidate generation built (incl.
-  catalog-manifest copy) and candidate-checked, swap, then the
-  post-selection point records `acceptance {kind:
-  shadow_evaluation, passed: true}`; audit order per AuditEvent.
+  catalog-manifest copy) and candidate-checked, then — on a
+  catalog change only — the pre-change point (catalog-change
+  bullet below), swap, then the post-selection point records
+  `acceptance {kind: shadow_evaluation, passed: true}`; audit
+  order per AuditEvent / the catalog-change bullet.
 - **Routing fallback**: the pre-switch point is created after
   candidate validation + acquire verification and records
   `acceptance {kind: routing_candidate_validation, passed:
@@ -1499,23 +1525,56 @@ point never records a hoped-for acceptance, and nothing is
   + `recovery.promoted` (`flow: routing`) follow the swap.
 - **Catalog change** (cycle 6: the producing operation is
   defined, not implied) → the **only** catalog-adopting operation
-  is bootstrap. When a re-bootstrap's repo catalog manifest
-  differs from the live generation's `catalog-manifest.json`
-  copy, bootstrap is a catalog change as well as a selection: the
-  repo catalog must pass **complete** validation (manifest hashes
-  + cross-validation list) before selection, and before the swap
-  bootstrap creates a pre-change recovery point of the live state
+  is bootstrap. Bootstrap is a catalog change exactly when a live
+  generation exists and its `catalog-manifest.json` copy differs
+  from the repo catalog manifest; with no live generation (first
+  bootstrap, or safe-limited with no config) there is nothing to
+  guard and no pre-change point, and an unchanged manifest takes
+  none either. The exact order is: (1) the repo catalog passes
+  **complete** validation (manifest hashes + cross-validation
+  list) before selection — failure is `integrity_failure` exit 1,
+  no point allocated, previous state retained; (2) selection,
+  acquire, and shadow evaluation, then the candidate generation
+  (carrying the repo manifest) is built and candidate-checked —
+  any failure or exhaustion here follows the usual bootstrap
+  exits and likewise allocates **no** catalog-change point and
+  adopts nothing; (3) only after shadow + candidate check pass,
+  create+verify the pre-change point of the still-live state
   with `reason: catalog_change` recording
   `acceptance {kind: catalog_manifest, passed: true, detail:
-  {from_catalog_version, to_catalog_version}}`; the post-selection
-  point (`reason: bootstrap`, shadow acceptance) then follows the
-  swap as usual. A first bootstrap adopts the catalog with no
-  pre-change point (nothing to guard) and records the adopted
-  `catalog_version` in `bootstrap.selected`. No other command
-  adopts a catalog: policy/routing candidates carry the
-  generation's manifest (generation carry-over above), and
-  editing catalog files in the repo changes nothing live until a
-  bootstrap adopts them.
+  {from_catalog_version, to_catalog_version}}` (`from` = the live
+  copy's version, or `null` when the live generation has no
+  manifest copy (legacy generation, generation carry-over
+  above — a missing copy counts as differing), `to` = the repo
+  manifest's) — it therefore takes the lower `S<n>` of the two points; (4) swap `current`;
+  (5) create+verify the post-selection point (`reason:
+  bootstrap`, shadow acceptance) as usual. Failure handling: a
+  pre-change point failure at (3) aborts before the swap (exit 1
+  `recovery_point_failed`, `recovery.point_failed` +
+  `bootstrap.failed`, candidate removed, previous
+  config/readiness/catalog intact, no `recovery.promoted`); a
+  post-selection point failure at (5) rolls the swap back as
+  usual (exit 1 `recovery_point_failed`, same audit pair, live
+  generation still on the old catalog) and the verified
+  pre-change point is **retained** — never deleted, retired, or
+  reused; a retry allocates fresh ids for both points. Audit
+  order for a catalog-change bootstrap is exactly
+  `bootstrap.started` → rejections/`bootstrap.selected` →
+  `bootstrap.shadow_evaluation` →
+  `recovery.point_created`/`recovery.point_verified`
+  (`catalog_change`) → swap →
+  `recovery.point_created`/`recovery.point_verified`
+  (`bootstrap`) → `recovery.promoted` → `bootstrap.ready`.
+  The reported recovery point — `recovery.promoted.detail.
+  point_id`, `bootstrap.ready.detail.recovery_point_id`, and the
+  CLI `recovery_point_id` — is always the **post-selection**
+  point, never the pre-change point, whose id appears only in
+  its own point events and `rollback --list`. A first bootstrap
+  records the adopted `catalog_version` in
+  `bootstrap.selected`. No other command adopts a catalog:
+  policy/routing candidates carry the generation's manifest
+  (generation carry-over above), and editing catalog files in
+  the repo changes nothing live until a bootstrap adopts them.
 - **Code change (rollback checkout)** → schema-version
   compatibility check above (`kind: schema_compatibility`); the
   target point's own recorded acceptance already passed at its
@@ -1746,23 +1805,31 @@ recovery points present, `retired` recovery points present
 (justification named), live generation `catalog-manifest.json` differing from
 the repo manifest, stale/corrupt rebuildable audit index, disk headroom below the
 state ceiling but approaching it, stale pre-bootstrap `policy.json`
-beside a live generation, torn audit tail (doctor truncates it first —
-below — and reports the truncation as an advisory). **Healthy means
+beside a live generation, torn audit tail (doctor verifies the
+prefix, truncates an only-torn tail first — below — and reports
+the truncation as an advisory). **Healthy means
 exactly: zero integrity problems.** Advisories never make doctor
 unhealthy and never change its exit code (0 healthy even with
 advisories; 1 iff an integrity problem exists), never block
 `--clear-safe`, and never enter safe mode; a down-but-startable daemon
-is advisory, full stop. Doctor is a **write-capable command**: it
-truncates a torn audit tail under the audit flock before checking
-(appending `audit.tail_truncated`), then runs checks, writes
-`doctor-last.json`, and appends `doctor.checked` — truncate-then-report,
-so the report describes the state after the truncation it performed.
+is advisory, full stop. Doctor is a **write-capable command**:
+under the audit flock it first **verifies** the audit chain
+(complete-line prefix, read-only — AuditEvent torn-tail rule),
+and only if the sole defect is a torn final fragment does it
+truncate that fragment before checking (appending
+`audit.tail_truncated`); then it runs checks, writes
+`doctor-last.json`, and appends `doctor.checked` —
+verify-then-truncate-then-report, so the report describes the
+state after any truncation it performed. A corrupt prefix,
+with or without a torn fragment, is never truncated or
+appended to (corrupt-audit rules below).
 **Doctor lock protocol (cycle 4, normative)** — lock ordering is
 maintenance → daemon → audit, never the reverse (plan.md):
 plain `doctor` takes the maintenance lock **shared** (wait bound
 120 s; timeout exits 2, `error.code = maintenance_timeout`, writing
 nothing — no truncation, no `doctor-last.json`, no audit event), then
-the audit flock for torn-tail truncation, runs checks against the
+the audit flock to verify the chain and truncate an only-torn
+tail (above), runs checks against the
 generation `current` resolves to under that shared hold (so no swap
 can interleave — **snapshot consistency**: every check in one
 doctor run reads that one resolved generation plus the state files
@@ -1776,10 +1843,15 @@ final run: write `doctor-last.json`, append `doctor.checked`,
 exit 0. If they find integrity problems, doctor must enter safe
 mode, which a shared hold cannot do: it writes **nothing yet**,
 releases shared, acquires **exclusive** (wait 120 s; no
-shared→exclusive upgrade), re-resolves `current` and **re-runs
-the integrity checks** under the exclusive hold, and the recheck
-is the final run: if the recheck is clean (the fault was repaired
-concurrently), no safe mode is entered, `doctor-last.json` +
+shared→exclusive upgrade), re-resolves `current`, re-verifies
+the audit chain under the audit flock (a corrupt prefix found
+now — torn fragment or not — puts the remaining writes under
+the corrupt-audit rules below: safe-mode file still written,
+no truncation, no `doctor-last.json`, no append; an only-torn
+tail found now is truncated and reported as an advisory of the
+final run), and **re-runs the integrity checks** under the
+exclusive hold, and the recheck is the final run: if the
+recheck is clean (the fault was repaired concurrently), no safe mode is entered, `doctor-last.json` +
 `doctor.checked` record the clean recheck, exit 0; if problems
 remain, it writes `safe-mode.json`, then `doctor-last.json`, then
 appends `doctor.checked` followed by
@@ -1790,9 +1862,13 @@ the exclusive acquisition times out, doctor writes
 `doctor-last.json` from the shared-hold results and appends
 `doctor.checked` (audit flock), still exits 1 naming the
 problems, and warns in `warnings[]` that safe mode was **not**
-entered (retry is the operator's move).
+entered (retry is the operator's move) — unless the audit log
+is corrupt, in which case the corrupt-audit rules below win:
+no `doctor-last.json`, no append, and `warnings[]` names both
+the unentered safe mode and the skipped writes.
 `doctor --safe` takes **exclusive** from the start (wait 120 s, else
-exit 2 writing nothing), truncates a torn tail, runs checks, writes
+exit 2 writing nothing), verifies the audit chain and truncates
+an only-torn tail, runs checks, writes
 `safe-mode.json` (`entered_by: operator`) regardless of the check
 result — if safe mode is already present the original record is
 kept and no duplicate event is appended — writes `doctor-last.json`,
@@ -1803,7 +1879,8 @@ and in safe-mode-without-config (Readiness table); truly
 unbootstrapped (no config, no readiness record, no safe-mode
 record) it exits 2 `not_bootstrapped` and creates nothing.
 `doctor --clear-safe` takes **exclusive** (wait 120 s, else exit 2, safe mode untouched),
-truncates, checks, and clears `safe-mode.json` + audits
+verifies the audit chain and truncates an only-torn tail, checks,
+and clears `safe-mode.json` + audits
 `doctor.checked` then `recovery.safe_mode_cleared` only on zero integrity problems
 (exit 0); on any integrity problem it exits 1 and safe mode remains.
 **With no safe mode present (cycle 5)** it is not a silent no-op:
@@ -1817,17 +1894,22 @@ mode over a safe-limited record returns effective readiness to
 `safe-limited`, never to ready.
 `doctor --stop-daemon` takes **exclusive** (wait 120 s, else exit 2,
 daemon untouched) so no claim can start a goal against the daemon
-between the active-goal check and the kill. **Eligibility first
-(cycle 5)**: inside the lock it re-resolves `current`, reads the
-config's backend@endpoint, and refuses — exit 2 `goal_active` if a
+between the active-goal check and the kill. Inside the lock it
+first verifies the audit chain under the audit flock: a corrupt
+prefix (torn fragment or not) refuses exit 1 `integrity_failure`
+before eligibility or any act, with nothing truncated or
+written; an only-torn tail is truncated there (audited) and
+that truncation stands even if eligibility then refuses.
+**Eligibility first (cycle 5)**: it then re-resolves
+`current`, reads the config's backend@endpoint, and refuses — exit 2 `goal_active` if a
 goal is `planning`/`running` in this state dir, exit 2
 `daemon_external` for a reachable daemon with no record here,
 exit 2 `daemon_not_recorded` when no Teli-started record exists
 for the current backend@endpoint (including safe-limited/no-config,
 where there is no backend at all) — **before** running checks or
-writing `doctor-last.json`/`doctor.checked` (a torn-tail truncation
-already performed stands and is audited). On the success path it
-then runs the full checks (snapshot-consistent, as plain doctor),
+writing `doctor-last.json`/`doctor.checked` (the verified
+only-torn truncation above stands and is audited). On the
+success path it then runs the full checks (snapshot-consistent, as plain doctor),
 verifies pid + start time, SIGTERMs the daemon, waits up to 10 s,
 SIGKILLs if still alive, clears that one map key under the daemon
 lock, writes `doctor-last.json`, and audits `doctor.checked` then
@@ -1840,10 +1922,13 @@ exit is 1 with the doctor object.
 `doctor --retire-point S<n> --justification "<text>"` takes
 **exclusive** (wait 120 s, else exit 2, nothing written) and
 follows RecoveryPoint retirement above: eligibility (point
-currently `corrupt`, justification non-empty, audit appendable)
-is checked inside the hold before any write; on success it
-appends `recovery.point_retired`, updates the DB row index,
-re-runs the checks, writes `doctor-last.json`, appends
+currently `corrupt`, justification non-empty, audit chain
+verified appendable) is checked inside the hold before any
+write or truncation — a corrupt prefix, torn fragment or not,
+refuses exit 1 `integrity_failure` with nothing truncated or
+written; on success it first truncates an only-torn tail
+(`audit.tail_truncated`), then appends
+`recovery.point_retired`, updates the DB row index, re-runs the checks, writes `doctor-last.json`, appends
 `doctor.checked`, and exits with the post-retirement verdict
 (0/1, doctor object). It never enters or clears safe mode by
 itself.
@@ -1899,10 +1984,21 @@ exit 0 `--safe` with `healthy: false`) with `warnings[]` naming
 (exit 1 `integrity_failure`, error object; daemon untouched, point
 not retired) because their acts require their audit events
 (`backend.daemon_stopped`, `recovery.point_retired`) to be
-recordable. A torn tail is not corruption and follows the
-truncate-then-report rules as before. Repair of a corrupt audit
-is manual/operator (restore from backup); no command truncates,
-rewrites, or rolls back the audit log.
+recordable. Verification precedes any truncation in every
+form (lock protocol above), so this is decided before doctor
+writes anything audit-side: an **only-torn** tail (complete-line
+prefix verifies) is not corruption and follows the
+verify-then-truncate-then-report rules; a corrupt prefix with
+a torn fragment trailing it is corrupt, full stop — the
+fragment is left in place, `warnings[]` names the skipped
+truncation alongside the other skipped writes, and no form
+truncates or appends. The same verification gate is re-applied
+before the final run's `doctor-last.json` write and audit
+append in every form, so corruption appearing mid-run is
+caught the same way (an only-torn tail then is truncated and
+reported as an advisory of that final run). Repair of a
+corrupt audit is manual/operator (restore from backup); no command truncates,
+rewrites, or rolls back a corrupt audit log.
 **Doctor in safe-limited (cycle 4)**: with a `safe-limited` readiness
 record and no config, doctor still runs: integrity checks are catalog
 manifest hashes, audit chain (if an audit log exists), readiness

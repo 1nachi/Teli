@@ -71,7 +71,9 @@ state dir; its git tag is state-dir-scoped,
 same checkout also starts at `S0` under its own tag, and
 foreign/legacy tags are ignored), daemon ownership. Wall time
 ≤ 2 min with cached model. Re-running `bootstrap` in the same state
-dir creates `S1` (ids are allocated by scanning DB + snapshots +
+dir with an unchanged catalog creates `S1` (a changed catalog
+takes a pre-change point first, so that run reports the
+post-selection point `S2`; ids are allocated by scanning DB + snapshots +
 in-scope git tags + audit and are never reused, even after a rollback); a failed/exhausted
 re-bootstrap leaves the previous ready configuration and readiness
 intact and exits 1 saying so (never a downgrade to safe-limited).

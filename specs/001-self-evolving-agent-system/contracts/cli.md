@@ -109,7 +109,7 @@ that cannot proceed; it is never `usage`/`not_bootstrapped`/
 | Corrupt `config.json` | Effective `safe-limited` (`config_corrupt`) or `safe-mode` if the overlay is present; `run`/`resume` exit 3, no goal; `status` exit 0 with `preset_id`/`model_id`/`backend_id`/`daemon`/`resident_model` `null` and the corruption named in `integrity_problems[]`; `doctor` integrity exit 1; `policy show` still works (policy is a separate file); `bootstrap`/`rollback` repair |
 | Corrupt `policy.json` | `status` exit 0, `autonomy_mode: null`, corruption in `integrity_problems[]`; `policy show`/`mode` show exit 1 `integrity_failure`; `policy set`/`mode` set exit 1 `integrity_failure`, nothing written (no recovery point taken over a corrupt policy); `run` exit 1 `integrity_failure`, no goal persisted; `doctor` integrity exit 1; repair is rollback, or bootstrap only with `--force` after the operator removes/replaces the file (bootstrap never silently discards a corrupt policy) |
 | Corrupt DB (`teli.db` fails `integrity_check`/unreadable) | `status` exit 0 degraded: `goals: []`, `active_goal_id: null`, `open_gaps: null`, `last_recovery_point_id: null`, corruption in `integrity_problems[]` (arrays stay arrays; `open_gaps` is the one stated `null`-when-unknown count); `run`/`resume`/`pause`/`stop` exit 1 `integrity_failure`, no goal persisted/changed; `rollback --list` exit 0 listing from snapshot dirs + in-scope tags + audit (union minus DB rows); `rollback` proceeds only with `--force` (live goals unknowable — stated in output), otherwise exit 1 `integrity_failure`; `bootstrap` exit 1 `integrity_failure`, previous state retained (it does not copy-forward or discard a corrupt DB); `doctor` integrity exit 1 |
-| Corrupt audit (non-tail line / hash mismatch) | `audit` renders the valid prefix, then a final `{"integrity_failure": true, ...}` line (`--json`) / stderr warning (human), exit 1; `status` exit 0 naming it in `integrity_problems[]`; write-capable commands exit 1 `integrity_failure` before appending (nothing truncates a corrupt non-tail line) — including `bootstrap`/`rollback`, which therefore cannot repair over a corrupt audit; plain/`--safe`/`--clear-safe` `doctor` still runs and still enters/clears safe mode by file, but writes no `doctor-last.json` and appends no audit event (doctor object, exit per form, `warnings[]` names the skipped writes); `doctor --stop-daemon`/`--retire-point` refuse exit 1 `integrity_failure` before acting (data-model.md DoctorRecord). A torn **tail** is not corruption: existing truncate-then-report rules |
+| Corrupt audit (non-tail line / hash mismatch) | `audit` renders the valid prefix, then a final `{"integrity_failure": true, ...}` line (`--json`) / stderr warning (human), exit 1; `status` exit 0 naming it in `integrity_problems[]`; write-capable commands exit 1 `integrity_failure` before appending (nothing truncates a corrupt non-tail line) — including `bootstrap`/`rollback`, which therefore cannot repair over a corrupt audit; plain/`--safe`/`--clear-safe` `doctor` still runs and still enters/clears safe mode by file, but writes no `doctor-last.json` and appends no audit event (doctor object, exit per form, `warnings[]` names the skipped writes); `doctor --stop-daemon`/`--retire-point` refuse exit 1 `integrity_failure` before acting (data-model.md DoctorRecord). Verification of the complete-line prefix under the audit flock precedes any truncation: an only-torn **tail** is not corruption (verify-then-truncate-then-report), but a corrupt prefix with a torn fragment trailing it is corrupt — fragment left in place, nothing truncated or appended |
 | Corrupt safe-mode record | Fail closed as safe mode present (combinations table); `status` exit 0, `safe_mode: {entered_at: null, reason: "safe_mode_record_corrupt", entered_by: null}`; `doctor` integrity exit 1 |
 | Malformed catalog (bad JSON/schema/cross-validation/hash mismatch — data-model.md complete list) | `bootstrap` exit 1 `integrity_failure`, no config/readiness change, reasons in `details`; `doctor` integrity problem exit 1 (doctor object); `policy set`/`mode` set candidate check fails exit 1 `integrity_failure`, nothing written; `status`/`run` do not load the catalog and are unaffected |
 | Malformed operator input (unknown preset/key/goal, invalid mode/value/cwd, bad flag form) | Exit 2 with `invalid_preset`/`invalid_policy`/`unknown_goal`/`usage` as tabulated — never `integrity_failure` |
@@ -262,12 +262,25 @@ data-model.md RecoveryPoint).
 - **Catalog adoption (cycle 6)**: bootstrap is the only
   catalog-adopting operation and requires **complete** catalog
   validation (exact capability set, non-empty ProbeSet with all
-  three kinds — data-model.md); a merely structural/skeleton
-  catalog is `integrity_failure` exit 1, never safe-limited. If
-  the repo catalog manifest differs from the live generation's
-  copy, a pre-change `catalog_change` recovery point (acceptance
-  `catalog_manifest`) is taken before the swap; policy/routing
-  never adopt a catalog and carry the generation's manifest.
+  three kinds — data-model.md) before selection; a merely
+  structural/skeleton catalog is `integrity_failure` exit 1,
+  never safe-limited, and no point is allocated. If a live
+  generation exists and the repo catalog manifest differs from
+  its copy, the exact order (data-model.md acceptance ordering)
+  is selection/shadow/candidate-check → pre-change
+  `catalog_change` point (acceptance `catalog_manifest`) of the
+  still-live state → swap → post-selection `bootstrap` point;
+  failures before the pre-change point allocate none, a
+  pre-change point failure aborts before the swap, and a
+  post-selection point failure rolls the swap back retaining
+  the verified pre-change point (both exit 1
+  `recovery_point_failed`, previous state intact). With no live
+  generation or an unchanged manifest there is no pre-change
+  point. The reported `recovery_point_id` (output, `--json`,
+  `bootstrap.ready`, `recovery.promoted`) is always the
+  post-selection point, never the pre-change point.
+  Policy/routing never adopt a catalog and carry the
+  generation's manifest.
 - **Maintenance lock + interlock**: bootstrap holds the maintenance lock
   exclusively for the whole run and checks goals **inside** it (plan.md).
   While a goal is active (`planning`/`running`) it refuses — exit 2,
@@ -458,7 +471,9 @@ line, fields per data-model.md). Read-only — in particular it **never
 truncates a torn tail**: a torn last line is reported as a warning
 (stderr; with `--json`, a final `{"torn_tail": true, ...}` line) and the
 valid prefix is rendered; the next write-capable command (closed
-enumeration, data-model.md — `doctor` included) truncates it. Works in
+enumeration, data-model.md — `doctor` included) truncates it
+after verifying the prefix (a corrupt prefix is never truncated,
+data-model.md). Works in
 safe-limited and safe mode.
 Exit 0 · 2 not bootstrapped / unknown `--goal`.
 
@@ -692,9 +707,11 @@ unhealthy), model residency, stale claim, unverified points,
 catalog-changed-since-promotion, disk
 headroom (advisory). **Healthy means exactly zero integrity problems**;
 advisories are reported but exit stays 0. Doctor is a **write-capable
-command** (truncate-then-report): under the audit flock it first
-truncates a torn audit tail if present (appending
-`audit.tail_truncated`, reported as an advisory), then runs checks,
+command** (verify-then-truncate-then-report): under the audit
+flock it first verifies the complete-line prefix, and only if
+the sole defect is a torn final fragment truncates it
+(appending `audit.tail_truncated`, reported as an advisory),
+then runs checks,
 records `state/doctor-last.json`, and audits `doctor.checked`. Works
 in safe-limited and safe mode; this is the recovery core's front door.
 Safe mode is entered only on an integrity failure (or `--safe`), never
@@ -769,7 +786,10 @@ integrity, and the daemon object is `null`.
   `doctor-last.json` and append no audit event (`warnings[]`
   names the skipped writes); `--stop-daemon`/`--retire-point`
   refuse exit 1 `integrity_failure` before acting
-  (data-model.md DoctorRecord).
+  (data-model.md DoctorRecord). This includes a corrupt prefix
+  with a torn fragment trailing it: verification precedes
+  truncation, so the fragment is left in place and nothing is
+  truncated or appended; only an only-torn tail is truncated.
 - `--json` fields: `{schema_version, healthy, readiness,
   problems[{check, severity, detail, remedy}],
   advisories[{check, severity, detail, remedy}], daemon, warnings[]}`

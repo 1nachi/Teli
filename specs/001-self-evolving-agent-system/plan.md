@@ -412,24 +412,32 @@ committed.
    from the current generation, config replaced, host profile replaced
    by the fresh probe; policy from fresh defaults only if none exists,
    else carried — and a pre-bootstrap `state/policy.json` is adopted
-   into the first generation and removed after success), atomically
-   swap `state/current`, then take the recovery
-   point snapshot of that generation (bootstrap is the only
-   catalog-adopting operation: complete catalog validation is
-   required, and adopting a changed catalog first takes a
-   pre-change `catalog_change` point — data-model.md acceptance
-   ordering; id allocated by the monotonic
+   into the first generation and removed after success),
+   candidate-check it, then — only if a live generation exists
+   and its catalog-manifest copy differs from the repo manifest —
+   take the pre-change `catalog_change` point of the still-live
+   state, atomically swap `state/current`, then take the
+   post-selection recovery point snapshot of the new generation
+   (bootstrap is the only catalog-adopting operation: complete
+   catalog validation before selection, and the catalog-change
+   order/failure/audit/reported-id rules are normative in
+   data-model.md acceptance ordering; ids allocated by the monotonic
    scan outside the restored DB, scoped to this state dir's
    `state_id` tag prefix — `S0` only when no in-scope point trace
    exists, ids never reused, foreign/legacy tags ignored —
    data-model.md RecoveryPoint identity),
    write `state/readiness.json` (`ready`), clear any safe mode, emit
-   `recovery.promoted` (`flow: bootstrap`), and
-   audit the whole selection trail. If snapshot creation fails, the
-   `current` swap is rolled back: first bootstrap leaves no config,
-   re-bootstrap leaves the previous configuration/readiness fully intact;
-   exit 1, audited. A failed re-bootstrap for any reason likewise leaves
-   the previous config/readiness intact (exit codes in contracts/cli.md).
+   `recovery.promoted` (`flow: bootstrap`, `point_id` = the
+   post-selection point — also the CLI/`bootstrap.ready` reported
+   `recovery_point_id`, never the pre-change point), and
+   audit the whole selection trail. If the pre-change point fails,
+   bootstrap aborts before the swap; if the post-selection
+   snapshot fails, the `current` swap is rolled back and a
+   verified pre-change point is retained: first bootstrap leaves
+   no config, re-bootstrap leaves the previous
+   configuration/readiness/catalog fully intact; exit 1
+   `recovery_point_failed`, audited. A failed re-bootstrap for
+   any reason likewise leaves the previous config/readiness intact (exit codes in contracts/cli.md).
    Bootstrap holds the **maintenance lock** for its whole run (below) and
    refuses while a goal is active, or while `queued`/`paused`/`blocked`
    goals exist unless `--force` lists and overrides them.
@@ -757,9 +765,13 @@ data-model.md AuditEvent, with the closed event-name list and per-event
 detail schema). **Torn tail**: a torn/partial last line (crash
 mid-append) is truncated **only by a write-capable command** (closed
 enumeration in data-model.md AuditEvent — `doctor` included: doctor is
-write-capable and truncate-then-reports) under the audit flock before
-its first append (`audit`/`status` are read-only here: they report it,
-never truncate); the truncation event
+write-capable and verify-then-truncate-then-reports) under the
+audit flock before its first append, and only after verifying
+the complete-line prefix under that flock: a corrupt prefix,
+even with a torn fragment trailing it, is never truncated or
+appended to (corrupt-audit rules, data-model.md DoctorRecord);
+an only-torn tail is truncated (`audit`/`status` are read-only
+here: they report it, never truncate); the truncation event
 records the lost seq range and seq continues at last-valid + 1
 (data-model.md). Earlier lines are never
 rewritten, and a corrupt non-tail line is a hard integrity error
@@ -991,18 +1003,33 @@ this fallback chain is the only one, everywhere). Global options
   acquired_at, released_at}`: `holder_kind` is exactly
   `bootstrap|rollback|policy|routing|doctor`, `operation` is a
   short string naming the section (e.g. `routing_swap`,
-  `doctor_clear_safe`), `goal_id` is the covered goal or `null`
-  (routing: the holder's own goal; policy: the goal active at
-  acquisition, else `null`; bootstrap/rollback/doctor: `null` —
-  they run with no covered goal), and `released_at` is `null`
-  while held. **Before releasing the flock** the holder moves its
-  record into `last_released` with `released_at` set and sets
+  `doctor_clear_safe`), `goal_id` is the covered goal or `null`:
+  for **every** holder kind it is the `planning`/`running` goal
+  active at acquisition, else `null` (routing's own goal is that
+  goal; read from the live generation's DB at acquisition, and
+  `null` when no live generation/readable DB exists). No kind
+  records `null` over an active goal — doctor,
+  bootstrap, and rollback sections block that goal's refresher
+  exactly as policy/routing sections do, so they cover it too
+  (bootstrap/rollback then refuse on it inside the lock; the
+  record still covers the refresher delay their refusal caused).
+  `released_at` is `null` while held. **Before releasing the
+  flock** the holder moves its record into `last_released` with `released_at` set and sets
   `holder: null` — retained, not removed. **Grace is never
   overwritten (cycle 6)**: a new exclusive holder acquiring during
   a previous holder's grace window writes only the `holder`
   field and leaves `last_released` untouched, so the earlier
   section's grace survives a following section; `last_released`
-  is replaced only by a later release. Shared holders write no
+  is replaced only by a later release. That replacement cannot
+  lose the grace: a following holder that acquired while the
+  goal was still active recorded that same goal (above), so its
+  release replaces `last_released` with an entry covering the
+  same goal and a later `released_at` — grace is thereby
+  **extended** to the following release, never erased by it,
+  however long the following section blocked the refresher.
+  A release recording `goal_id: null` replaces a covering grace
+  only when no goal was active at that holder's acquisition,
+  i.e. no live owner still needs it. Shared holders write no
   record. A verified live holder (pid + start time match)
   covering a goal exempts that goal's heartbeat age from the
   900 s stale-claim reclaim for the section's duration **and
@@ -1063,13 +1090,13 @@ this fallback chain is the only one, everywhere). Global options
   | Doctor `--stop-daemon` (daemon kill + map key clear) | maintenance exclusive, then daemon lock | 120 s | yes | active goal/external/no record exit 2, daemon untouched | `backend.daemon_stopped` |
   | Daemon record write (adapter `start()` ensuring daemon) | daemon lock (brief map read-modify-write); bootstrap already holds maintenance exclusive, run/routing take daemon lock alone | 30 s | endpoint from config snapshot | timeout: daemon may be running unrecorded — treated as external thereafter, never killed; start proceeds only if reachable, else infra failure | `backend.daemon_started` |
   | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear; a failed clear is an advisory, never fatal | none (doctor reports advisories in `doctor.checked`) |
-  | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | torn tail truncated only by write-capable commands before first append | the event itself; `audit.tail_truncated` for truncation |
+  | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | prefix verified under the flock before any truncation/append; only-torn tail truncated only by write-capable commands before first append; corrupt prefix (torn fragment or not) never truncated/appended to | the event itself; `audit.tail_truncated` for truncation |
   | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
   | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
   | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless. **Shared timeout** on the index row: the artifact file stays (orphan, hash still citable as evidence), the step ends `blocked` naming the timeout, exit 1 | evidence refs in the owning event |
   | GapRecord insert/update | maintenance shared, conditional owner when in-goal | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count, never double-counted); doctor reports a missing index row as advisory until then | `gap.recorded` / `gap.updated` |
   | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
-  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace) | n/a | n/a | stale/expired-grace record confers no exemption; cleared by next write-capable command, never during active grace | none |
+  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release extends that grace to its own `released_at`) | n/a | n/a | stale/expired-grace record confers no exemption; cleared by next write-capable command, never during active grace | none |
   | Doctor `--retire-point` (point retirement + `doctor-last.json`) | maintenance exclusive; audit flock for `recovery.point_retired`/`doctor.checked` | 120 s | yes | ineligible point/missing justification exit 2, corrupt audit exit 1 `integrity_failure`, nothing written in either case | `recovery.point_retired`, `doctor.checked` |
   | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
   | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
