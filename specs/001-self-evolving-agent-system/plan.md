@@ -70,7 +70,9 @@ measurably (single-writer JSONL append + fsync on material events only).
 **Constraints**:
 - 8 GiB VRAM hard ceiling, ~7.4 GiB practically available after desktop;
   model + KV cache must fit with ≥ 1 GiB headroom. 22 GiB RAM, no swap:
-  hybrid offload of large models is out of v1 scope.
+  hybrid offload of large models is an optional, validator-gated catalog
+  preset for hosts with sufficient RAM headroom, never the default
+  (research.md R-04).
 - Local-first: no network required after catalog models are cached; remote
   APIs only on explicit operator opt-in.
 - Deterministic safety: integrity, budgets, approval classification,
@@ -305,7 +307,7 @@ registry entry only), self-evolution + scout + gap-driven promotion
 (FR-014…016 — gap records stored, no engine), lagged repair ratchet +
 qualification suite (Principle IV full form), embeddings/retrieval index
 (file search + bounded context instead), MCP server, multi-model pools,
-hybrid-offload large models, macOS/Windows/CPU-only profiles, web/messaging
+macOS/Windows/CPU-only profiles, web/messaging
 interfaces. Each deferral is a later Spec Kit feature, not a TODO comment.
 
 ## Project Structure

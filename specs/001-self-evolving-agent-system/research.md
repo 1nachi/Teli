@@ -58,7 +58,7 @@ models already cached, no standalone `llama-server`.
   harness (opencode etc.) — rejected: Teli's mission is to own its control
   loop and audit trail, and harness lock-in is what Principle VI forbids.
 
-## R-04 Model class for v1: VRAM-resident 8–9B, no hybrid offload — **Departure**
+## R-04 Model class for v1: VRAM-resident 8–9B by default; hybrid offload optional — **Departure**
 
 - **Decision**: v1 presets use fully VRAM-resident models that fit
   weights + KV in ~7.4 GiB usable VRAM with ≥1 GiB headroom (reference:
@@ -70,7 +70,9 @@ models already cached, no standalone `llama-server`.
   AVX2-only CPU offload makes the control loop painful. v1's job is to prove
   bootstrap → goal → verify → audit → rollback end-to-end; model quality is
   a catalog swap later, which is exactly what the catalog is for.
-- **Alternatives**: Hybrid offload presets (deferred, catalog can add them);
+- **Alternatives**: Hybrid offload as default (rejected, OOM risk above);
+  hybrid offload banned outright (rejected — other hosts can afford it,
+  and the catalog + validator exist precisely to gate this per-host);
   API-first control model (rejected by clarified local-first default).
 
 ## R-05 Storage: JSONL audit + SQLite state + JSON catalog — **Departure (partial)**
