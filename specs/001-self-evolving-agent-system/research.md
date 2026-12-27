@@ -60,8 +60,16 @@ models already cached, no standalone `llama-server`.
   wins**. `Preset.eligible_backends[]` is the authoritative ordered
   list; `ModelRecord.runtime_requirements.eligible_backends[]` is a
   constraint intersected with it, never a second order. Availability
-  means binary present + daemon reachable (where one exists) + version
-  in the catalog-declared supported range. Required features use the
+  is per daemon kind (data-model.md `BackendRecord.daemon`): for Ollama,
+  binary present + version in the catalog-declared supported range +
+  (daemon reachable **or startable** — the adapter starts `ollama serve`
+  itself before acquire/shadow, audited, ownership recorded, and leaves
+  a Teli-started daemon running; it never kills an operator-started
+  one); for llama.cpp/vLLM/MLX, binary present + version in range (the
+  adapter starts the server); for the remote API, endpoint configured +
+  credential env var present (key never stored), version range n/a;
+  the `stub` backend is test-only and validator-rejected without
+  `--allow-stub`. Required features use the
   closed vocabulary in data-model.md (`hybrid_offload`,
   `kv_cache_control`, `structured_output`, `tool_calling`,
   `vision_input`, `long_context`). Acquire/shadow infrastructure
@@ -125,9 +133,13 @@ models already cached, no standalone `llama-server`.
 ## R-05 Storage: JSONL audit + SQLite state + JSON catalog — **Departure (partial)**
 
 - **Decision**: Append-only JSONL audit log (hash-chained) as source of
-  truth; SQLite WAL for queryable state (goals, work units, artifacts,
-  recovery points), rebuildable from audit/artifacts; catalog and host
-  profile as JSON files; artifacts content-addressed by SHA-256.
+  truth for decisions; SQLite WAL for queryable state (goals, work
+  units, artifacts, recovery points) under the `current/` generation
+  pointer; catalog and host profile as JSON files; artifacts
+  content-addressed by SHA-256. Correction (cycle 2): the DB is **not**
+  fully rebuildable from audit — audit rebuilds the history index, but
+  goal/work-unit state restore comes from recovery-point snapshots
+  (audit is never rolled back; artifacts are retained).
 - **Rationale**: Old-project used pure file blackboard (`world.json`,
   `blackboard.json`, `history.jsonl`). Files are legible and diffable —
   kept for audit/catalog/config. But "show me all failed work units for goal
@@ -157,10 +169,14 @@ models already cached, no standalone `llama-server`.
 
 - **Decision**: Plane 0 is `src/teli/recovery.py` — deterministic, imports
   nothing from control, runnable via `teli doctor/rollback` when control is
-  broken. Recovery points = git tag + hash-manifested state snapshot;
-  promotion/rollback = atomic symlink pointer swap. Isolation in v1 is
-  filesystem permissions + approval-gate classification. Separate OS user,
-  read-only mounts, lag-2 ratchet and qualification suite are deferred.
+  broken. Recovery points = git tag `teli-rp-<id>` + hash-manifested state
+  snapshot; promotion/rollback = new generation + atomic `current`
+  symlink swap. Correction (cycle 2): isolation in v1 is
+  **approval-gate classification only** under the trusted-workspace
+  model — there are no filesystem-permission or OS-user boundaries in
+  v1 (everything runs as the operator's user). Separate OS user,
+  read-only mounts, sandboxing, lag-2 ratchet and qualification suite
+  are deferred hardening.
 - **Rationale**: The ratchet protects against self-modification; v1 has no
   self-modification, so building the full ratchet now is ceremony without a
   threat model. What v1 needs is the *seam* and the *drill*: verified
