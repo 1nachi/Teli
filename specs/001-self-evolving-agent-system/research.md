@@ -74,8 +74,10 @@ models already cached, no standalone `llama-server`.
   (daemon reachable **or startable** — the adapter starts `ollama serve`
   itself before acquire/shadow, audited, ownership recorded, and leaves
   a Teli-started daemon running; it never kills an external
-  (operator- or other-state-dir-started) one); for llama.cpp/vLLM/MLX, binary present + version in range (the
-  adapter starts the server); for the remote API, endpoint configured +
+  (operator- or other-state-dir-started) one); for llama.cpp/vLLM, server binary present + version in range (the
+  adapter starts its per-model server child); for MLX — in-process,
+  no daemon kind (cycle 5) — package importable + version in range
+  + `darwin`/`arm64`; for the remote API, endpoint configured +
   credential env var present (key never stored), version range n/a;
   the `stub` backend is test-only and validator-rejected without
   `--allow-stub`. Required features use the
@@ -182,7 +184,7 @@ models already cached, no standalone `llama-server`.
 
 - **Decision**: Plane 0 is `src/teli/recovery.py` — deterministic, imports
   nothing from control, runnable via `teli doctor/rollback` when control is
-  broken. Recovery points = git tag `teli-rp-<id>` + hash-manifested state
+  broken. Recovery points = state-dir-scoped git tag `teli-rp-<state_id>-<id>` + hash-manifested state
   snapshot; promotion/rollback = new generation + atomic `current`
   symlink swap. Correction (cycle 2): isolation in v1 is
   **approval-gate classification only** under the trusted-workspace

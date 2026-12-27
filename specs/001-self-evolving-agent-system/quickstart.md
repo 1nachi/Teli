@@ -66,10 +66,13 @@ running; shadow-evaluation probe set passes; `state/readiness.json`
 records `ready` with the preset; status shows effective readiness
 `ready` plus the persisted record, active model, autonomy mode
 `ask-destructive`, recovery point `S0` (first allocated id in a fresh
-state dir), daemon ownership. Wall time
+state dir; its git tag is state-dir-scoped,
+`teli-rp-<state_id>-S0`, so another fresh state dir against the
+same checkout also starts at `S0` under its own tag, and
+foreign/legacy tags are ignored), daemon ownership. Wall time
 ≤ 2 min with cached model. Re-running `bootstrap` in the same state
-dir creates `S1` (ids are allocated by scanning DB + snapshots + git
-tags + audit and are never reused, even after a rollback); a failed/exhausted
+dir creates `S1` (ids are allocated by scanning DB + snapshots +
+in-scope git tags + audit and are never reused, even after a rollback); a failed/exhausted
 re-bootstrap leaves the previous ready configuration and readiness
 intact and exits 1 saying so (never a downgrade to safe-limited).
 
@@ -78,7 +81,8 @@ intact and exits 1 saying so (never a downgrade to safe-limited).
 Self-contained; three independent fresh state dirs:
 
 ```bash
-# 2a. Explicit invalid preset: hard error, no fallback, nothing written.
+# 2a. Explicit invalid preset: hard error, no fallback, no config/
+# readiness/generation written (the audit log records the refusal).
 S=$(mktemp -d)
 uv run teli bootstrap --state-dir "$S" --offline --preset no-such-preset
 echo "exit=$?"   # expect 2
@@ -99,7 +103,9 @@ uv run pytest tests/integration/test_bootstrap_fallback.py -q
 ```
 
 Expected: the explicit `--preset` is refused as a hard error (exit 2)
-with audited reasons — no silent fallback, no config written, and a
+with audited reasons — no silent fallback, no config/readiness/
+generation written (the audit chain, created by the attempt,
+records `bootstrap.started` and the rejection), and a
 refused `run` persists no goal. An explicit preset that validates but
 fails acquire/shadow exits 1 with no chain advance and no config
 change. Automatic selection falls back through the chain
@@ -175,24 +181,28 @@ uv run teli doctor --state-dir "$S"; echo "exit=$?" # expect 1, names S1 hash mi
 uv run teli status --state-dir "$S"                 # expect effective readiness safe-mode
                                                     # (doctor integrity failure entered it;
                                                     #  readiness record itself still ready)
-uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"  # expect 2, unverified refused,
+uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"  # expect 2, corrupt point refused,
                                                     # nothing changed, still safe-mode
 # 3. Roll back to the verified point (works in safe mode):
 uv run teli rollback --to S0 --state-dir "$S"; echo "exit=$?"  # expect 0
 uv run teli status --state-dir "$S"                 # expect ready, safe mode cleared
 uv run teli policy show --state-dir "$S"            # expect max_steps back to default 100
-uv run teli rollback --list --state-dir "$S"        # S0 verified; S1 still listed, unverified
-                                                    # (union listing — ids are never reused)
+uv run teli rollback --list --state-dir "$S"        # S0 verified; S1 still listed, state corrupt
+                                                    # (recorded-verified, hash now fails;
+                                                    #  union listing — ids are never reused)
 uv run teli audit --state-dir "$S" --limit 20       # recovery.rollback present; audit NOT rolled back
 # 4. The next point allocated is S2, never a reused S1:
 uv run teli policy set budgets.max_steps_per_goal 90 --state-dir "$S"
 uv run teli rollback --list --state-dir "$S"        # expect S2 verified alongside S0/S1
 ```
 
-Expected: doctor names the integrity failure with a remedy (exit 1 —
-integrity, not advisory; a down-but-startable daemon in the same report
-would be advisory and would not fail doctor) and enters safe mode;
-the corrupt point is listed but refused with no state change;
+Expected: doctor re-hashes every recorded-verified point, names
+S1's hash mismatch as the integrity failure with a remedy (exit 1 —
+integrity, not advisory, because S1 was recorded verified before
+it was corrupted; a never-verified point in the same report would
+be advisory only, as would a down-but-startable daemon) and enters safe mode;
+the corrupt point is listed (`state: corrupt`, `verified: false`)
+but refused with no state change;
 rollback to the verified point works from safe mode, clears it, and
 restores the pre-change policy value (schema version read from the
 tag via `git show` before checkout, snapshot re-hashed and reconciled
@@ -210,7 +220,7 @@ exits 2 `no_recovery_point`.
 ```bash
 S=$(mktemp -d); uv run teli bootstrap --state-dir "$S" --offline
 DEMO=$(make_demo)   # own fresh repo; slow.py runs ~60 s
-uv run teli run "Run python3 slow.py and report its final output" \
+uv run teli run "Run python3 ./slow.py and report its final output" \
   --state-dir "$S" --cwd "$DEMO" &
 RUN_PID=$!
 # Wait (bounded) for the goal to be claimed — active_goal_id is null
@@ -240,7 +250,10 @@ uv run teli audit --state-dir "$S" --goal "$GOAL"   # pause_requested/paused/res
                                                     # stop_requested/stopped all present
 ```
 
-Expected: status shows the active goal/work unit; pause is recorded
+Expected: `python3 ./slow.py` is the routine workspace-script
+form (explicit relative path, no interpreter options —
+contracts/task-result.md), so it runs without a prompt in the
+default mode; status shows the active goal/work unit; pause is recorded
 (`goal.pause_requested`), halts at a step boundary (`paused`,
 `pause_reason = operator`, resumable after process exit, foreground
 exit 5) — it does not kill a running shell action, hence the 90 s

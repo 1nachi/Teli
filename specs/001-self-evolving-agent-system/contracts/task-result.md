@@ -139,17 +139,27 @@ not a wrapper here — it asks outright, background rule above); `python -c`/`-m
 with arbitrary code is destructive unless the module is on the routine
 allowlist (`pytest` via the test-runner rule below). `env` with any
 execution-altering assignment (above) is destructive.
-**Credential assignment in any form is destructive (cycle 4)**: an
+**Credential assignment in any form is destructive (cycle 4,
+forms completed cycle 5)**: an
 assignment to a credential-pattern name (`*_KEY`, `*_TOKEN`,
-`*_SECRET`) **or to the exact custom name in
+`*_SECRET`), to an execution-altering name (closed list above),
+**or to the exact custom name in
 `Policy.api_credential_env`** (even when that name matches no
-pattern, e.g. `MY_CRED`) asks wherever it appears — leading
-assignment (`FOO_TOKEN=x ls`), `env` command form (`env FOO_TOKEN=x
-ls`, `env MY_CRED=x ls`), shell builtin forms (`export FOO_KEY=x`,
-`declare`/`local`/`typeset`/`readonly FOO_SECRET=x`, with or without
-a following command), after any compound operator (`ls && FOO_TOKEN=x
+pattern, e.g. `MY_CRED`) asks wherever it appears and in every
+assignment form — plain (`FOO_TOKEN=x ls`) and **append**
+(`FOO_TOKEN+=x ls`, `PATH+=:/tmp/evil ls`, `export
+FOO_KEY+=x`), leading, `env` command form (`env FOO_TOKEN=x
+ls`, `env MY_CRED=x ls`), shell builtin forms with or without
+flags and with or without a value (`export FOO_KEY=x`, `export
+FOO_KEY`, `export -p` — environment dump, `declare -x
+FOO_SECRET=x`, `declare FOO_SECRET`, `local`/`typeset`/
+`readonly` likewise, `typeset -x MY_CRED=x`, `readonly MY_CRED`),
+after any compound operator (`ls && FOO_TOKEN=x
 cat x`, subshell and command-substitution segments included), and
-inside any wrapper's inner command. `env` itself is classified by
+inside any wrapper's inner command. `unset` of a credential or
+execution-altering name likewise asks (it changes what later
+segments see). The `+=` form is an assignment for every rule in
+this section, never a distinct operator. `env` itself is classified by
 its inner command only in the exact form `env [-i] [NAME=value …]
 <command>` with every assignment checked by the env rules above; any
 other `env` option (`-u`, `--unset`, `-S`, …) asks. Reading a
@@ -195,7 +205,12 @@ path to a routine tool (`/usr/bin/git status`) is fine provided the
 basename matches the allowlist entry and the directory is a pinned
 directory (`.venv/bin` restriction as above); an absolute path elsewhere
 asks. Workspace scripts are routine only invoked by explicit relative
-path (`./script.sh`) under the workspace-script rule below.
+path (`./script.sh`, or `python3 ./script.py` / `python
+./script.py` with no interpreter options and the script path
+resolving inside the workspace — the routine form for running a
+workspace Python script, cycle 5) under the workspace-script rule
+below; `python3 script.py` (no `./`), `python3 -u ./script.py`,
+and any interpreter flag ask.
 **Bundled/attached short flags** are parsed, not string-matched: `ls -la`
 is `-l -a`; `head -n5` and `head -n 5` are the same allowed option; a
 bundled flag containing any unlisted letter asks.
@@ -516,7 +531,12 @@ names **absent** (executor test), and `FOO_TOKEN=x ls` asks;
 `pytest --junitxml=/tmp/junit.xml` asks; executor reaping: a shell
 action spawning a child (`sh -c 'sleep 100' ` via a workspace script)
 leaves no surviving process after action end, timeout, stop, or claim
-loss. Cycle-4 credential cases: `env FOO_TOKEN=x ls`,
+loss. Cycle-5 assignment/script cases: `FOO_TOKEN+=x ls`,
+`PATH+=:/tmp/evil ls`, `export FOO_KEY`, `export FOO_KEY+=x`,
+`declare -x FOO_SECRET=x`, `typeset -x MY_CRED=x`, `readonly
+MY_CRED`, `unset FOO_TOKEN` (all ask); `python3 ./slow.py`
+routine (workspace script, explicit relative path) vs
+`python3 slow.py`, `python3 -u ./slow.py` (ask). Cycle-4 credential cases: `env FOO_TOKEN=x ls`,
 `env MY_CRED=x ls` (with `Policy.api_credential_env = MY_CRED`),
 `export FOO_KEY=x; ls`, `declare FOO_SECRET=x`, `readonly MY_CRED=x`,
 `ls && FOO_TOKEN=x cat x`, `env -u FOO_TOKEN ls`, `printenv
@@ -586,11 +606,16 @@ daemon before acquire/shadow/goal execution — for Ollama, binary present
 (audited `backend.daemon_started`, ownership in `state/daemon.json`
 keyed by `"<backend_id>@<endpoint>"` — data-model.md DaemonRecord);
 a Teli-started daemon persists across invocations and is left running,
-`stop()` unloads the model only (`keep_alive=0`; llama.cpp's per-model
-server child is stopped as model unload), and a daemon with no record
+`stop()` unloads the model only (`keep_alive=0`; llama.cpp's and
+vLLM's per-model server children are stopped as model unload),
+and a daemon with no record
 in this state dir (operator- or other-state-dir-started: **external**)
 is never killed and never adopted. Availability is therefore binary present +
-(daemon reachable or startable), never "daemon already up". The `api`
+(daemon reachable or startable) for Ollama, binary + version for
+llama.cpp/vLLM (adapter-started child), package + version +
+platform for **MLX, which is in-process — there is no `mlx_http`
+daemon kind** — with `reachable`/`startable` defined exactly per
+backend in data-model.md DaemonRecord, never "daemon already up". The `api`
 backend's availability is endpoint configured + credential env present
 (key never stored); `stub` is test-only and validator-rejected without
 `--allow-stub`. `Preset.eligible_backends[]` is the authoritative

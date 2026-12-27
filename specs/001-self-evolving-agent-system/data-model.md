@@ -106,9 +106,17 @@ supported range **and** (daemon reachable **or startable** — binary
 executable and endpoint is the local default/loopback endpoint, so the
 adapter can start `ollama serve` itself; a configured non-local endpoint
 that does not answer is unavailable, never startable). For
-`llama_cpp_http`/`vllm_http`/`mlx_http`, binary present + version in range
-(the adapter starts the server per model; no pre-existing daemon is
-required). For `https_api`: `Policy.api_endpoint` configured **and** the
+`llama_cpp_http`/`vllm_http`, the server binary (`llama-server` /
+`vllm`) is present and executable and its version is in range (the
+adapter starts the server per model as its own child; no pre-existing
+daemon is required, and a server started by anyone else is never
+adopted — DaemonRecord). For `mlx` there is **no daemon kind**:
+MLX is **in-process** (cycle 5, the single semantics everywhere —
+there is no `mlx_http`): availability is the `mlx` Python package
+importable in Teli's environment, its version in
+`BackendRecord.supported_version_range`, and the host platform
+`darwin`/`arm64` (unified memory); on any other platform the backend
+is unavailable with reason `platform_unsupported`. For `https_api`: `Policy.api_endpoint` configured **and** the
 credential environment variable named by `Policy.api_credential_env` is
 present and non-empty in the process environment **and** effective
 `allow_api` is set (no network probe at selection time; under `--offline`
@@ -139,10 +147,16 @@ numerically against the `b####` build parsed from `llama-server
 --version` (either the `b1234` form or the bare `version: 1234` form);
 a probed version that cannot be parsed in its backend's grammar, or
 that falls outside the range, makes the backend unavailable with that
-reason recorded; **`null` = not applicable** — exactly the `api` and
-`stub` records, which have no local binary version), `daemon` (closed enum:
-`ollama_http` | `llama_cpp_http` | `vllm_http` | `mlx_http` | `https_api`
-| `null`; `null` = in-process/no daemon, exactly the `stub` record).
+reason recorded; for `mlx` the probed version is the installed `mlx`
+package version, parsed as semver like `ollama`/`vllm`;
+**`null` = not applicable** — exactly the `api` and
+`stub` records, which have no local version), `daemon` (closed enum:
+`ollama_http` | `llama_cpp_http` | `vllm_http` | `https_api`
+| `null`; `null` = in-process/no daemon, exactly the `mlx` and
+`stub` records; the mapping id → daemon kind is fixed —
+`ollama`→`ollama_http`, `llama.cpp`→`llama_cpp_http`,
+`vllm`→`vllm_http`, `api`→`https_api`, `mlx`/`stub`→`null` — and a
+catalog record stating any other pairing fails catalog validation).
 The `api` record's endpoint and credential come from policy
 (`Policy.api_endpoint`, `Policy.api_credential_env` — the env var **name**
 only; the key itself is never stored in policy, config, catalog, or audit).
@@ -173,7 +187,8 @@ This is the shadow-evaluation admission
 set (plan.md Bootstrap step 4); its version is recorded in
 `bootstrap.shadow_evaluation` (and `routing.shadow_evaluation`).
 
-**Profile/Tier**: `id`, match rules (min VRAM, ISA, RAM), `preset_chain[]`
+**Profile/Tier**: `id`, `priority`, `match_rules` (the canonical
+field name everywhere — an object, below), `preset_chain[]`
 (ordered fallback — **the sole chain definition**; presets carry no
 fallback pointer of their own). There is no `envelope` field (cycle 3):
 the exact validator formulas below are the whole memory-fit rule, with
@@ -185,10 +200,17 @@ only after every local preset has been rejected, and only under
 effective `allow_api` (local-first is a chain-order fact, not a hope).
 
 **Tier matching (cycle 4, normative)**: each Profile/Tier carries
-`id`, `priority` (int), match rules (`min_vram_mib` against the
-selected GPU's `vram_total_mib`, `min_ram_gib` against
-`memory.total_gib`, `required_isa[]` ⊆ `cpu.isa[]`, optional
-`gpu_vendor`, optional `os_family`), and `preset_chain[]`. Tiers are
+`id`, `priority` (int), `match_rules` — an object with exactly the
+fields `Profile.match_rules.min_vram_mib` (int ≥ 0, against the
+selected GPU's `vram_total_mib`; 0 when no GPU is required),
+`Profile.match_rules.min_ram_gib` (number ≥ 0, against
+`memory.total_gib`), `Profile.match_rules.required_isa[]`
+(⊆ `cpu.isa[]`), and optional `Profile.match_rules.gpu_vendor` /
+`Profile.match_rules.os_family` (string or `null`; `null`/absent =
+no constraint) — and `preset_chain[]`. `match_rules` is the only
+spelling: no document or catalog file uses a variant field name for
+it, and an unknown key inside `match_rules` fails catalog
+validation. Tiers are
 tried in ascending `priority`; the **first tier whose every match rule
 passes wins** — there is no best-fit scoring and no later tier is
 consulted. Duplicate `priority` values fail catalog validation.
@@ -216,6 +238,65 @@ whose `capabilities[]` lists that capability; every entry in every
 in `providers[]`; every `Preset.control_model` exists; a `deferred`
 capability (gui/browser) has `providers[]` empty in v1.
 
+**Catalog cross-validation — complete list (cycle 5, normative)**.
+Catalog load validates all of the following before any selection;
+any failure is a catalog validation failure (exit mapping:
+contracts/cli.md malformed-input table) and no preset is selected
+from a partially valid catalog:
+- Every catalog file is a `schema_version: 1` wrapper object of the
+  stated shape; unknown top-level/record fields, wrong types,
+  duplicate `id`s within a file, and malformed JSON fail. The
+  manifest lists exactly the catalog files other than itself, every
+  listed hash matches, and no unlisted catalog file exists.
+- `ModelRecord`: `digest` is 64 lowercase hex; `size_bytes`,
+  `kv_bytes_per_token`, `runtime_requirements.gpu_resident_bytes`,
+  `runtime_requirements.cpu_ram_mib` are ints ≥ 0 with
+  `gpu_resident_bytes ≤ size_bytes`; `context_max` > 0;
+  `quantization` is `null` exactly for API records (the API field
+  values above, incl. the digest formula, hold exactly);
+  `runtime_requirements.eligible_backends[]` is non-empty and every
+  entry is an existing `BackendRecord.id`;
+  `runtime_requirements.required_features[]` ⊆ the closed feature
+  vocabulary; every `capabilities[]` entry is an existing
+  `Capability.id` whose `providers[]` lists this model (inverse
+  check below); `license` carries spdx + commercial_use.
+- `Preset`: `tier` is an existing `Profile.id`; `control_model`
+  exists; `context_tokens` > 0 and ≤ the model's `context_max`;
+  `budgets` keys ⊆ the nine `budgets.*` keys with values inside the
+  Policy bounds; `requires[]` entries are known runtime names;
+  `eligible_backends[]` is non-empty, duplicate-free, and every
+  entry exists; `offload: hybrid` implies `llama.cpp` ∈
+  `eligible_backends[]` and the model's `gpu_resident_bytes <
+  size_bytes`; an API preset's model is an API record and its
+  `eligible_backends[]` is exactly `[api]`; no production preset
+  declares `stub`.
+- `Profile`: `priority` values are unique; `match_rules` has
+  exactly the canonical fields above with in-bounds values;
+  `preset_chain[]` is non-empty and duplicate-free, every entry is
+  an existing preset whose `Preset.tier` equals this profile's
+  `id`, and every API preset in the chain comes after every
+  non-API preset (local-first is validated, not hoped for).
+- `Capability`: `status` ∈ `active|deferred` (stored values only —
+  `unavailable` is computed, Capability below); `providers[]`
+  entries are model ids only (never tool names), each existing and
+  listing the capability in `ModelRecord.capabilities[]`, and the
+  inverse holds for every model; a `deferred` capability has
+  `providers[]` empty; an `active` capability has at least one
+  provider.
+- `BackendRecord`: the id set is exactly the six closed ids; the
+  id → `daemon` mapping is the fixed one above;
+  `provides_features[]` ⊆ the closed vocabulary;
+  `supported_version_range` is `null` exactly for `api`/`stub` and
+  parses in its backend's grammar otherwise.
+- `ProbeSet`: probe ids unique; `kind`/`check.kind` pair as stated
+  (structured-output↔`json_schema`, tool-call↔`tool_envelope`,
+  coding↔`pytest_fixture`); `timeout_seconds` in 1..3600;
+  `fixture_files` paths relative with no `..` and no external
+  fixture reference anywhere.
+Catalog validation does **not** require any preset to be
+satisfiable on this host — that is selection's job (safe-limited is
+a valid outcome, a malformed catalog is not).
+
 **Validator fit formulas (exact, normative)** — all byte counts converted
 to MiB by `/ 1048576`; no term is counted twice:
 - `kv_mib = ceil(Preset.context_tokens * ModelRecord.kv_bytes_per_token / 1048576)`
@@ -231,10 +312,37 @@ to MiB by `/ 1048576`; no term is counted twice:
   ModelRecord.size_bytes : 0) + 1073741824` (1 GiB reserve). The state
   ceiling (`budgets.max_state_bytes`) is enforced separately at runtime
   (Policy), not double-counted here.
+- **No-GPU terms (cycle 5)**: with no GPU probed,
+  `HostProfile.selected_gpu_index` and
+  `OperatingConfiguration.gpu_index` are `null`,
+  `desktop_reserve_mib`/`usable_vram_mib` are defined as 0, and the
+  VRAM fit term passes exactly when `gpu_resident_bytes = 0` and
+  `kv_mib = 0` — i.e. only `api`/`stub` candidates (and a tier with
+  `match_rules.min_vram_mib = 0`) can be selected on a GPU-less
+  host; every local GPU candidate is eliminated with reason
+  `memory_fit_no_gpu`, never by a divide-by-zero or an assumed
+  envelope. RAM fit still applies as written.
+- **API terms (cycle 5)**: for an `api` candidate every fit term is
+  the zero the API field values make it (VRAM, RAM, disk); the
+  non-zero validator terms are `context_tokens ≤ context_max`,
+  license policy, effective `allow_api`, `Policy.api_endpoint`
+  configured and valid (https, or http on loopback only), the
+  credential env var named by `Policy.api_credential_env` present
+  and non-empty, and not `--offline`. No network probe is made at
+  selection time.
+- **MLX unified-memory term (cycle 5)**: for an `mlx` candidate the
+  VRAM formula does not apply (no discrete VRAM); fit is
+  `(gpu_resident_bytes/1048576 + kv_mib) ≤
+  memory.available_gib*1024 - 8192` MiB (weights+KV inside
+  available unified memory with 8 GiB spare), and the RAM-fit term
+  is not then double-counted.
 
 ## OperatingConfiguration (JSON: `state/current/config.json`, read through the `state/current` generation pointer — RecoveryPoint layout below) — FR-002
 
-Selected preset + resolved values: `preset_id`, `control_model` (id +
+Selected preset + resolved values: `state_id` (the state-dir
+identity scoping recovery-point tags — RecoveryPoint identity
+below; recorded here and in `Readiness.state_id`, the two must
+agree), `preset_id`, `control_model` (id +
 digest), `backend`, `backend_endpoint` (normalised endpoint for the
 selected backend, or `null` for adapter-managed/in-process backends —
 DaemonRecord endpoint provenance), `gpu_index`
@@ -264,7 +372,7 @@ bootstrap, `policy set`/`mode set` create `<state-dir>/policy.json`
 defaults plus the set applied. The first successful bootstrap **adopts**
 that file: its contents become the first generation's `policy.json`
 verbatim (no fresh defaults are written over it), and once the
-generation swap and S0 snapshot have succeeded, `<state-dir>/policy.json`
+generation swap and first scoped-point snapshot have succeeded, `<state-dir>/policy.json`
 is **removed** (migrated — the generation copy is thereafter the only
 policy). A bootstrap that fails or exhausts into safe-limited adopts
 nothing: `<state-dir>/policy.json` stays where it was for the next
@@ -324,7 +432,21 @@ exit 2 / refused revision, nothing written):
 `budgets.max_api_calls_per_goal` (int 0..100000),
 `budgets.max_tokens_per_goal` (int 0..1000000000),
 `api_endpoint` (string URL or `null`),
-`api_credential_env` (env-var name, `[A-Z_][A-Z0-9_]*`),
+`api_credential_env` (env-var name matching `[A-Z_][A-Z0-9_]*`
+**and** not an execution-altering or reserved name — cycle 5: it
+must not be `PATH`, `HOME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`,
+`IFS`, `CDPATH`, `MAKEFLAGS`, `CC`, `CXX`, `LD`, `AR`,
+`DOCKER_HOST`, `SSH_AUTH_SOCK`, `OPENSSL_CONF`, `PERL5LIB`,
+`RUBYLIB`, or `GEM_HOME`, must not start with `LD_`, `DYLD_`,
+`GIT_`, `PYTHON`, `NODE_`, `UV_`, `PIP_`, `NPM_CONFIG_`,
+`CARGO_`, `RUSTFLAGS`, `GOFLAGS`, `JAVA_TOOL_`, `_JAVA_OPTIONS`,
+`RUBYOPT`, `PERL5OPT`, `LUA_PATH`, or `LUA_CPATH`, and must not
+start with `TELI_` except the default `TELI_API_KEY` itself — a
+credential name that doubles as an execution-altering variable
+would let the scrub/assignment rules be turned against the
+executor, so `policy set api_credential_env PATH` is exit 2
+`invalid_policy`, and a stored policy violating this is an
+integrity problem doctor names),
 `license_policy.require_known_license` (bool),
 `license_policy.require_commercial_use` (bool),
 `gap_failure_threshold` (int 1..100),
@@ -463,6 +585,48 @@ again. The same partial-counts rule applies to bootstrap's aggregate
 candidate whose uncached `ModelRecord.size_bytes` exceeds the
 remaining download budget is skipped with that reason (never started);
 a download that reaches the cap mid-transfer aborts at the cap.
+**Routing budget precedence (cycle 5, normative)**: the cap-met
+candidate **skip** and the shadow/download budget-exhaustion
+**failure** are distinguished by when the cap was met. A candidate
+whose effective cap is already met by counters consumed *before*
+that candidate was tried is skipped (reason recorded, next
+candidate considered; if every candidate is skipped the goal ends
+`blocked` naming the capability, old model resident — a skip is
+not a budget failure). Exhaustion *caused by the candidate being
+tried* — its shadow charges pushing `consumed_tokens`/
+`consumed_api_calls` to the cap, or its download reaching the
+download cap mid-transfer with `consumed_download_bytes` at the
+cap — ends the goal `failed` naming the budget
+(`budget.exhausted`, exit 1) after cleanup (candidate unloaded,
+old model reloaded); no further candidate is tried, because the
+budget is spent, not merely unsuitable for that candidate. A
+candidate download that fails below the cap (network, digest) is
+an ordinary candidate failure and the chain advances.
+**Claim-loss charge persistence (cycle 5, normative)**: routing
+charges are persisted **incrementally**, never only at attempt
+end. Download bytes are charged at least every 16 MiB received
+and at attempt end/abort; shadow tokens/API calls are charged
+after each probe (each retry included) before the next probe
+starts. Each incremental charge first appends
+`routing.charge_recorded` `{charge_kind:
+download|shadow_tokens|shadow_api_calls, amount,
+candidate_preset_id}` under the audit flock, then applies the
+amount to the Goal counters and sets
+`Goal.charge_reconciled_seq` to that event's `seq`, in one
+conditional-owner DB write (shared maintenance lock). If the
+claim is lost between the audit append and the DB write (0 rows),
+the charge survives in audit: the **reconciler** — run inside the
+stale-claim reclaim transaction and again before a resume claim —
+scans `routing.charge_recorded` events for the goal with `seq >
+Goal.charge_reconciled_seq`, sums them into the counters, and
+advances `charge_reconciled_seq` to the last applied seq, exactly
+once (idempotent; a second reconciliation applies nothing). A
+claim-lost loop's cleanup appends one final
+`routing.charge_recorded` for bytes/tokens spent since the last
+incremental charge before it exits 6 — audit appends are not
+goal-state writes and remain permitted after claim loss (as
+`goal.claim_lost` already is). `charge_reconciled_seq` is an int,
+default 0, persisted on the Goal row.
 **Cap re-evaluation on routing**: before the generation swap, the
 candidate preset's effective budgets (`min(policy, Preset.budgets
 cap)`) are re-evaluated against the goal's persisted consumed
@@ -490,7 +654,22 @@ this goal (routing holder is the goal's owner, or a policy section
 recorded the goal as active at acquisition), the goal is not
 reclaimed however old the heartbeat is while that holder verifies;
 a dead holder's record is stale, confers no exemption, and is cleared
-by the next write-capable command — transitions to
+by the next write-capable command. **Holder-release grace (cycle
+5)**: the holder record is **retained after release** with
+`released_at` set (plan.md lock protocol), and the exemption
+extends past the release instant — heartbeat age is exempt until
+the earlier of `released_at + 120 s` and the first successful
+refresher beat after release (`claim_heartbeat_at >
+released_at`) — because the refresher may need a beat to land
+after a long section and a reclaim in that window would fence a
+live owner for the section's own delay. The reclaim check reads
+the holder record **inside its shared maintenance hold** (so it
+cannot race the holder's release write, which happens before the
+exclusive flock is dropped) and **defers** reclaim while grace is
+active, the record covers this goal, and the owner pid +
+start time verify alive: the claimant keeps polling under the
+claim wait bound instead of transitioning the goal; a dead owner
+gets no grace and is reclaimed normally — transitions to
 `blocked` with `blocked_reason = interrupted` and `claim_generation`
 incremented (fencing the old owner), audited
 (`goal.interrupted`), and the claim proceeds; the operator revives or
@@ -512,11 +691,17 @@ pause takes effect (goal becomes `paused`) and again on resume claim;
 `stop_requested` is cleared when the goal becomes `stopped`. If both are
 set, **stop wins** — the goal stops, never pauses. Flags on a terminal
 goal are always false. `resume_jump_count` bookkeeping for explicit-
-resume starvation is a store-level counter (plan.md), not a Goal field.
+resume starvation is not a Goal field: it lives in
+`state/resume-jumps.json` (plan.md writer matrix — schema,
+rollback behaviour, and corrupt-file handling are normative
+there).
 
 ## WorkUnit (SQL: `work_units`) — FR-004/007
 
-`id`, `goal_id`, `seq`, `title`, `capability` (coding|terminal|verify|…),
+`id`, `goal_id`, `seq`, `title`, `capability` (a `Capability.id`:
+`coding|terminal|verification` in v1 — the single spelling is
+`verification`, never `verify`; deferred ids may appear only on a
+gap-recorded request, never on an executed work unit),
 `acceptance_criteria`, `status`
 (`pending|running|verified|failed|blocked|skipped`), `budget`
 (steps/seconds), `attempts`, `result_ref` (artifact hash), `depends_on[]`
@@ -536,13 +721,32 @@ truncated inline preview).
 
 ## Capability (JSON: `catalog/abilities.json`, manifest-checksummed) — FR-008
 
-`id` (coding, terminal, verification; gui/browser present as
-`status: deferred`), `status` (closed enum: `active` — routable in v1;
-`deferred` — registered seam only, requesting it records a GapRecord;
-`unavailable` — provider missing on this host, routing falls back),
-`description`, `providers[]` (model ids / tool names),
-`acceptance` (golden suite reference). v1 routing: operating configuration's
-control model is the provider; fallback = next preset's model.
+`id` (exactly `coding`, `terminal`, `verification` active in v1 —
+`verification` is the single identity everywhere: work units, gap
+records, failure counters, and routing all name it that way, never
+`verify`; `gui`/`browser` present as `status: deferred`),
+`status` (closed **stored** enum: `active` — routable in v1;
+`deferred` — registered seam only, requesting it records a
+GapRecord), `description`, `providers[]` (**model ids only** —
+never tool names; the deterministic verifier is not a provider,
+`verification` is provided by control models listing it, and the
+inverse cross-validation above applies to it like every active
+capability), `acceptance` (golden suite reference).
+**`unavailable` is computed, never stored (cycle 5)**: a capability
+is unavailable *for a goal on this host* exactly when no preset in
+the matched tier's chain that validates under the goal's effective
+allow-flags provides it (Capability authority above); nothing in
+`abilities.json` or any state file records that fact, so it cannot
+go stale. Requesting a computed-unavailable active capability, or
+a deferred one, records a GapRecord immediately and the goal ends
+`blocked` naming the capability. **Provision rule**: catalog
+validation requires every `active` capability to have ≥1 provider
+model, and bootstrap selection rejects a preset whose control
+model does not list `coding` (reason `capability_missing`) — the
+primary capability is provisioned by construction; `terminal`/
+`verification` provision is computed per chain as above. v1
+routing: operating configuration's control model is the provider;
+fallback = next preset's model.
 
 ## Artifact (FS + SQL `artifacts`) — evidence
 
@@ -555,11 +759,58 @@ from audit, goals, work units.
 
 `schema_version` (1, required on every audit envelope — cycle 4;
 missing/newer is a hard integrity error, and the field is inside the
-hashed canonical record), `seq` (monotonic), `ts`, `actor` (`operator|control|recovery|system`),
+hashed canonical record), `seq` (monotonic), `ts`, `actor`
+(`operator|control|recovery|system` — assignment rule below),
 `event` (dotted name, e.g. `bootstrap.preset_rejected`,
 `action.approved`, `goal.verified`, `recovery.rollback`), `goal_id`,
 `work_unit_id`, `detail` (structured), `evidence[]` (artifact hashes),
-`outcome`, `prev_hash`, `hash`. **Hash construction (exact)**: `hash` is
+`outcome` (closed enum below), `prev_hash`, `hash`.
+**Actor, outcome, and order (cycle 5, normative)**: `actor` is
+assigned by who performed the recorded act, never by which process
+happened to append: `operator` for operator commands (`policy
+set`/`mode set` — including pre-bootstrap — `pause`/`stop`/
+`resume` requests, `doctor --safe`, a granted approval);
+`control` for the goal loop and its model-driven acts (goal
+lifecycle execution, actions, routing, AI `policy_revise` —
+`detail.actor_kind` still distinguishes operator vs AI on policy
+events); `recovery` for the recovery core (`recovery.*` except an
+operator-entered safe mode, `doctor.checked`, rollback);
+`system` for bootstrap selection/acquire/shadow and daemon
+start/stop performed by adapters. `outcome` is exactly one of
+`success` (the act completed), `failure` (attempted, did not
+complete), `refused` (not attempted — interlock, validation, or
+missing recovery point), `recorded` (a fact recorded with no
+success/failure of its own: `goal.submitted`, `gap.recorded`,
+`routing.charge_recorded`, `audit.tail_truncated`,
+`doctor.checked` — doctor's verdict rides in `detail`, not
+`outcome`). **Order**: `seq` order is append order under the audit
+flock and is the only ordering; within one operation the event
+sequence is the one stated for that flow (policy: RecoveryPoint
+acceptance sequence; routing: plan.md; doctor: DoctorRecord;
+bootstrap: `bootstrap.started` → rejections/`bootstrap.selected`
+→ `bootstrap.shadow_evaluation` → `recovery.point_created` →
+`recovery.point_verified` → `recovery.promoted` →
+(`policy.adopted` when a pre-bootstrap policy was adopted) →
+`bootstrap.ready`/`bootstrap.safe_limited`/`bootstrap.failed`;
+rollback: `recovery.rollback` → `recovery.promoted`). A material
+event describing an act is appended (and fsynced) before the act
+proceeds where the flow states it; completion events after.
+**Pre-bootstrap audit (cycle 5)**: the audit log is created
+**before bootstrap**, not excepted from it — the first
+state-creating command (`policy set`/`mode set` pre-bootstrap, or
+`bootstrap` itself) creates the state directory and
+`audit.jsonl`, and the pre-bootstrap `policy.revised` is its first
+event (`actor: operator`, `outcome: success`,
+`detail.pre_bootstrap: true`, `detail.recovery_point_id: null`).
+Bootstrap then appends to that same chain (it never starts a
+second one), and adoption of the pre-bootstrap policy appends
+`policy.adopted` after the recovery point is verified and
+`recovery.promoted` is emitted, before `bootstrap.ready` — i.e.
+only once adoption can no longer be rolled back by a point
+failure; the top-level file is removed at that same moment. Consequently `teli
+audit` works pre-bootstrap whenever an audit log exists (exit 0,
+rendering it); `not_bootstrapped` for `audit` applies only when
+no audit log exists at all (contracts/cli.md). **Hash construction (exact)**: `hash` is
 the lowercase hex SHA-256 of `prev_hash` (ASCII) + `"\n"` + the
 **canonical JSON** of the record **excluding the `hash` field itself**,
 where canonical JSON means keys sorted recursively, separators
@@ -606,7 +857,8 @@ mode change is `policy.revised` with `detail.key = autonomy_mode`),
 `goal.resumed`, `goal.interrupted`, `goal.claim_lost`,
 `audit.tail_truncated`, `backend.daemon_started` /
 `backend.daemon_stopped`, `routing.fallback`,
-`routing.shadow_evaluation`, `routing.fallback_failed`. Routine action
+`routing.shadow_evaluation`, `routing.fallback_failed`,
+`policy.adopted`, `routing.charge_recorded`. Routine action
 completions and progress events append without fsync.
 
 **Closed event-name enumeration** — `event` is exactly one of these;
@@ -645,9 +897,12 @@ failure_count, recovery_point_id, acceptance},
 `routing.shadow_evaluation` {from_preset_id, to_preset_id, capability,
 probe_set_version, probes[{id, passed, retries, failure_kind}], passed},
 `routing.fallback_failed` {from_preset_id, to_preset_id, capability,
-reason}, `gap.recorded` {capability, needed},
-`recovery.point_created` {point_id, reason, git_tag, git_commit,
-manifest_hash, acceptance}, `recovery.point_verified` {point_id,
+reason}, `routing.charge_recorded` {charge_kind, amount,
+candidate_preset_id} (incremental routing charge, Goal above),
+`policy.adopted` {from} (pre-bootstrap policy adopted into the
+first generation), `gap.recorded` {capability, needed},
+`recovery.point_created` {point_id, state_id, reason, git_tag,
+git_commit, manifest_hash, acceptance}, `recovery.point_verified` {point_id,
 manifest_hash, git_commit} (the manifest hash and commit in audit are
 what reconciled verification checks a restored snapshot against —
 RecoveryPoint identity below), `recovery.point_failed` {point_id,
@@ -677,9 +932,11 @@ Every event also carries the envelope fields above (`seq`, `ts`, `actor`,
 
 ## RecoveryPoint (SQL `recovery_points` + FS snapshot dir) — FR-011/017
 
-`id` (`S0`, `S1`, …), `created_at`, `reason` (closed enum:
+`id` (`S0`, `S1`, …), `state_id` (below), `created_at`, `reason`
+(closed enum:
 `bootstrap` | `policy_change` | `routing_fallback` | `catalog_change`),
-`git_tag` (**`teli-rp-<id>`**, e.g. `teli-rp-S0`), `git_commit`,
+`git_tag` (**`teli-rp-<state_id>-<id>`**, e.g.
+`teli-rp-9f2ac41b07e3-S0` — state-dir-scoped, cycle 5), `git_commit`,
 `state_snapshot_path` (state-dir-relative, `snapshots/<id>`),
 `manifest_hash` (SHA-256 of the snapshot `manifest.json` file bytes;
 `null` until the manifest is written), `verified` (bool, live-DB row
@@ -690,17 +947,44 @@ only — identity/reconciliation below), `verified_at` (timestamp or
 config/policy/DB — the field the rollback downgrade check compares;
 cycle 4 splits these two, which were one ambiguous field).
 
-**Identity allocation and verified reconciliation (cycle 4, normative)**.
+**State-dir identity (cycle 5, normative)**: git tags live in the
+shared repo checkout, state dirs do not — so point identity is
+scoped to the state dir. `state_id` is the first 12 lowercase hex
+characters of the SHA-256 of the canonical (absolute, symlink-
+resolved) state-dir path, computed when the state dir is first
+created and **recorded** in `OperatingConfiguration.state_id` and
+`Readiness.state_id` at first bootstrap; the recorded value is
+authoritative thereafter (moving the state dir does not orphan its
+tags, and a copied state dir is the same identity — its allocator
+still sees the shared tags and never reuses an id). If config and
+readiness record different `state_id`s, that is an integrity
+problem doctor names. Before any config/readiness exists the id is
+derived from the canonical path on demand and recorded by the
+first bootstrap that writes either file.
+**Identity allocation and verified reconciliation (cycle 4,
+state-scoped cycle 5, normative)**.
 Recovery-point ids are allocated by a monotonic allocator that lives
 **outside any single restored DB**, because rollback restores an older
 DB whose rows do not know about later points. Allocation happens
 under the **exclusive maintenance lock** (every point creation already
 runs in an exclusive section) and scans **all** of: the live DB's
 `recovery_points` ids, the `snapshots/S<n>` directory names, the git
-tags `teli-rp-S<n>`, and the audit log's `recovery.point_created` /
-`recovery.point_verified` / `recovery.point_failed` point ids. The
-allocated id is `S<max + 1>` over every `S<n>` found in any source
-(`S0` only when no source contains any point). **An allocated id is
+tags **`teli-rp-<state_id>-S<n>` for this state dir's `state_id`
+only**, and the audit log's `recovery.point_created` /
+`recovery.point_verified` / `recovery.point_failed` point ids.
+Tags belonging to another `state_id`, and **legacy unscoped tags
+`teli-rp-S<n>`** (pre-cycle-5 form), are **foreign**: they are
+ignored by allocation, listing, rollback, and doctor — never
+adopted, never deleted, never counted — so a fresh state dir's
+first point is `S0` however many other state dirs (or legacy
+points) share the checkout, and quickstart's per-fresh-state-dir
+`S0` expectations hold. Migration is therefore explicit and
+lossless-by-inaction: legacy points stay in git untouched but are
+not rollback targets for any state dir; the next bootstrap/policy
+change in a state dir creates its first scoped point. The
+allocated id is `S<max + 1>` over every `S<n>` found in any
+in-scope source (`S0` only when no in-scope source contains any
+point). **An allocated id is
 never reused** — not after a failed creation, a corrupt snapshot, a
 deleted snapshot directory, or a rollback to an earlier point: the
 first act after allocation, still under the lock, is creating the
@@ -716,7 +1000,7 @@ DB into the snapshot (so the snapshot DB contains the point's own
 self-row with `verified = false` — it is immutable thereafter and is
 never updated inside the snapshot); (4) write the remaining snapshot
 files and `manifest.json` (format below), compute `manifest_hash`;
-(5) create git tag `teli-rp-<id>` at `git_commit` (a pre-existing tag
+(5) create git tag `teli-rp-<state_id>-<id>` at `git_commit` (a pre-existing tag
 fails creation — the id is burned, never retagged); (6) verify by
 re-hashing every snapshot file against the manifest and checking the
 tag resolves to `git_commit`; (7) on acceptance + verification pass,
@@ -727,33 +1011,57 @@ acceptance result) and `recovery.point_verified`. On any failure in
 (3)–(6) the live row stays `verified = false`, `recovery.point_failed`
 is appended, and the operation that needed the point aborts before
 its change.
-**Considered verified** (what rollback accepts, `--list` reports, and
-doctor re-hashes) is a derived predicate, not the row flag alone: a
-point is considered verified exactly when (a) its snapshot files
-re-hash to its `manifest.json` entries and the SHA-256 of that
-manifest file equals a `manifest_hash` recorded **outside** the
-snapshot — the live DB row's `manifest_hash` with `verified = true`,
-or, for a restored snapshot whose self-row necessarily reads
-`verified = false`, the `manifest_hash` in the audit
-`recovery.point_verified` (or `recovery.point_created`) event for
-that id — **and** (b) the audit acceptance result for the point
-passed, **and** (c) tag `teli-rp-<id>` exists and resolves to the
-recorded `git_commit`. A snapshot self-row with `verified = false`
-therefore does **not** make its own point unverified after a restore,
-and a live row with `verified = true` does not make a corrupt
-snapshot verified. After a rollback swap, reconciliation updates the
+**Point states (cycle 5, normative)** — every in-scope point is in
+exactly one derived state, reported as `state` by
+`rollback --list` alongside the boolean `verified`
+(`verified` = state is `verified`):
+- **Recorded-verified** (the input predicate, not a state): a
+  `manifest_hash` for the point is recorded **outside** its
+  snapshot — the live DB row's `manifest_hash` with
+  `verified = true`, or the audit `recovery.point_verified` (or
+  `recovery.point_created` with passed acceptance) event for that
+  id. This is evaluated from the audit/live DB **regardless of
+  whether the point is currently considered verified** — a point
+  does not stop being recorded-verified by becoming corrupt.
+- **`verified`**: recorded-verified, **and** (a) its snapshot
+  files re-hash to its `manifest.json` entries and the SHA-256 of
+  that manifest file equals the recorded `manifest_hash`, **and**
+  (b) the audit acceptance result for the point passed, **and**
+  (c) tag `teli-rp-<state_id>-<id>` exists and resolves to the
+  recorded `git_commit`. (This is what earlier cycles called
+  "considered verified"; rollback accepts exactly this state.) A
+  snapshot self-row with `verified = false` therefore does **not**
+  make its own point unverified after a restore.
+- **`corrupt`**: recorded-verified but any of (a)/(b)/(c) now
+  fails — snapshot or manifest missing/unparseable, manifest-hash
+  mismatch against the recorded hash, any listed file
+  missing/hash/size-mismatched, an unlisted file present, tag
+  missing or resolving elsewhere. A live row with
+  `verified = true` does not make a corrupt snapshot verified; it
+  makes it corrupt. **Doctor's snapshot-integrity check re-hashes
+  every recorded-verified point** (not only currently-verified
+  ones — that distinction is the whole point) and a `corrupt`
+  point is an **integrity failure**: doctor exits 1 and enters
+  safe mode (DoctorRecord).
+- **`unverified`**: never recorded-verified — a burned reservation,
+  a `recovery.point_failed` attempt, an incomplete snapshot, or a
+  point with no audit acceptance/manifest record however intact
+  its files look. Doctor reports unverified points as an
+  **advisory** only (never integrity, never safe mode); rollback
+  refuses them exit 2 like corrupt points, but the report names
+  the state so the two are never conflated.
+After a rollback swap, reconciliation updates the
 restored DB's self-row for the target point to `verified = true` with
 the audit-recorded `manifest_hash` (the snapshot copy is untouched).
 Point listing is the **union** of live-DB rows, snapshot directories,
-git tags, and audit point events, so points created after a rollback
+in-scope git tags, and audit point events, so points created after a rollback
 target remain listed (and allocatable-around) even though the
 restored DB has no rows for them; fields for a point with no live row
-come from its audit events and snapshot manifest. With no audit
-acceptance/manifest record, a point is unverified however intact its
-files look.
+come from its audit events and snapshot manifest. Foreign/legacy
+tags are not listed (identity above).
 
 **Snapshot manifest format (cycle 4)**: `snapshots/<id>/manifest.json`
-is `{schema_version: 1, point_id, created_at, reason, git_tag,
+is `{schema_version: 1, point_id, state_id, created_at, reason, git_tag,
 git_commit, config_ref, snapshot_schema_version, files: {<name>:
 {sha256, size_bytes}}}` covering exactly `config.json`, `policy.json`,
 `catalog-manifest.json`, `teli.db`, `host-profile.json` (the manifest
@@ -762,8 +1070,9 @@ lowercase hex SHA-256 of the manifest file's exact bytes as written
 (UTF-8 JSON, keys sorted, separators `(",", ":")`, trailing newline);
 verification re-hashes the file bytes and every listed file, and a
 listed file missing, an unlisted file present (other than the
-manifest itself), or any hash/size mismatch makes the point
-unverified.
+manifest itself), or any hash/size mismatch makes a
+recorded-verified point `corrupt` (an unverified point stays
+`unverified` — point states above).
 
 **State layout (normative)**:
 ```text
@@ -771,11 +1080,13 @@ unverified.
   current -> generations/<gen-id>/   # symlink, swapped atomically
   generations/<gen-id>/              # live generation
     config.json  policy.json  teli.db  host-profile.json
+    catalog-manifest.json            # copy of repo catalog/manifest.json at promotion
   snapshots/S<n>/                    # immutable recovery-point snapshot
     config.json  policy.json  teli.db  host-profile.json
     catalog-manifest.json            # copy of catalog/manifest.json + catalog_version
     manifest.json                    # per-file SHA-256 of the snapshot set
-  audit.jsonl  audit.lock  maintenance.lock  run.pid
+  audit.jsonl  audit.lock  audit-index.db  maintenance.lock
+  maintenance-holder.json  resume-jumps.json  run.pid
   artifacts/<hash[:2]>/<hash>        # content-addressed, retained across rollback
   daemon.json  safe-mode.json  doctor-last.json  readiness.json
   policy.json                        # pre-bootstrap only; adopted+removed by first bootstrap
@@ -803,7 +1114,24 @@ no adopted pre-bootstrap policy); otherwise the carried policy is the
 policy. For rollback/promotion from a point, the new generation is a
 copy of that point's snapshot set instead of copy-forward. In every
 flow the candidate generation is built in a temp directory
-(`generations/.tmp-<gen-id>`), acceptance checks run against it there
+and **always includes a `catalog-manifest.json` copy** (cycle 5):
+for copy-forward flows the copy is taken from the repo's current
+`catalog/manifest.json` at candidate-build time (so the candidate
+check can verify equality with the repo catalog, and the promoted
+generation records the catalog it was promoted under); for
+rollback it is the snapshot's copy, retained as-is. The snapshot
+set's `catalog-manifest.json` is copied from the generation being
+snapshotted, never re-read from the repo at snapshot time (a
+pre-cycle-5 generation lacking the copy is the one exception: the
+repo manifest is copied and doctor advisories the legacy
+generation until the next promotion), so a
+point captures the manifest its generation was promoted under
+even if the repo catalog has since changed. Doctor treats a live
+generation manifest differing from the repo manifest as an
+advisory (`catalog_changed_since_promotion` — re-bootstrap to
+adopt), not an integrity failure; the repo catalog files failing
+their own manifest remains integrity. The temp directory is
+`generations/.tmp-<gen-id>`; acceptance checks run against it there
 (shadow probes likewise run in their own temp workspace and complete
 before install), it is renamed to `generations/<gen-id>` and fsynced,
 and only then is `current` swapped (tmp symlink + rename + fsync of
@@ -811,7 +1139,13 @@ the state dir) under the exclusive maintenance lock. A failure before
 the swap removes the temp generation and changes nothing live. The
 previous generation is retained until the next successful swap, then
 generations older than the previous one are pruned (current + previous
-only).
+only). **`generation_id` allocation (cycle 5)**: a generation id is
+`gen-<ULID>` generated at candidate-build time inside the exclusive
+section; if `generations/<gen-id>` or its `.tmp-` form already
+exists the id is regenerated (never reused, never overwritten).
+The id is recorded in `recovery.promoted.detail.generation_id` and
+is the `current` symlink's target name; pruning never removes the
+current or previous generation however old their ids are.
 
 **Snapshot set**: `config.json`, `policy.json`, `catalog-manifest.json`,
 `teli.db` (SQLite backup-API checkpoint, not a file copy of a live WAL),
@@ -821,8 +1155,8 @@ rollback; the rollback itself appends `recovery.rollback`. **Artifacts
 are retained** (content-addressed; orphans after rollback are harmless
 and remain citable evidence).
 
-**First-point semantics**: the first point ever allocated is `S0`
-(allocator above; if a burned reservation from a failed attempt
+**First-point semantics**: the first point allocated **in a state
+dir** is `S0` (allocator above, scoped to its `state_id`; if a burned reservation from a failed attempt
 exists, the first successful point is `S<n>` with n > 0 and no `S0`
 ever appears — ids are never reused to fill the gap). Bootstrap's
 point is taken after config+policy are written to a new generation,
@@ -843,18 +1177,19 @@ bootstrap's point snapshots the post-bootstrap known-good state;
 rollback runs under the exclusive maintenance lock in exactly this
 order: (1) interlock checks inside the lock (active goal refuses;
 queued/paused/blocked refuse unless `--force`); (2) dirty-tree check on
-Teli's checkout (refuse exit 2, paths listed); (3) target point
-verified — snapshot manifest re-hashed, unverified points refused
-exit 2; (4) **schema-version check before any checkout**: the supported
+Teli's checkout (refuse exit 2, paths listed); (3) target point in state `verified` — snapshot
+manifest re-hashed against the recorded hash; `corrupt` and
+`unverified` points refused exit 2, state named; (4) **schema-version check before any checkout**: the supported
 schema version is read from the point's tag without checking it out —
-`git show teli-rp-<id>:src/teli/__init__.py` and parse its
+`git show teli-rp-<state_id>-<id>:src/teli/__init__.py` and parse its
 `SCHEMA_VERSION = <int>` constant (that constant's location is
 normative) — and if the point's `snapshot_schema_version` is newer than the
 tagged code supports, refuse exit 2 (no silent downgrade, nothing
 touched); (5) record the pre-rollback HEAD (branch name if on one, else
 commit) and the pre-rollback `readiness.json`/`safe-mode.json`
 contents; (6) build the candidate generation from the snapshot in a
-temp directory; (7) check out the point's tag `teli-rp-<id>` as a
+temp directory; (7) check out the point's tag
+`teli-rp-<state_id>-<id>` as a
 detached HEAD in Teli's checkout; (8) swap `current` to the candidate
 generation; (9) reconcile the restored DB (below); (10) write
 `readiness.json` (`ready`, restored preset) and clear safe mode;
@@ -870,11 +1205,12 @@ compensation is best-effort and audited; if a compensating action
 itself fails, or integrity is otherwise in doubt, safe mode is entered
 and the report says so. Audit is never rolled back at any step.
 
-**No points**: `rollback --list` with no points is exit 0 with
-`points: []`; a rollback (default or `--to`) when no point is
-considered verified refuses exit 2, `error.code =
-no_recovery_point` (contracts/cli.md) — distinct from an unknown or
-unverified `--to` id. In safe-limited with no config and no points
+**No points**: `rollback --list` with no in-scope points is exit 0 with
+`points: []`; a rollback (default or `--to`) when no point is in
+state `verified` refuses exit 2, `error.code =
+no_recovery_point` (contracts/cli.md) — distinct from an unknown,
+`corrupt`, or `unverified` `--to` id (`invalid_state`, state named
+in `details`). Foreign/legacy tags do not count as points here. In safe-limited with no config and no points
 this is the expected state, not corruption.
 **Rollback reconciliation**: after the generation swap, the restored DB
 is reconciled before any goal runs: the target point's self-row is
@@ -888,22 +1224,62 @@ point) and remain visible in audit history. Rollback refuses while
 `queued`/`paused`/`blocked` goals exist unless `--force` is given, in
 which case they are listed before proceeding (contracts/cli.md).
 
-**Acceptance check per change kind** (recorded before promotion, SC-003;
-the result rides in `recovery.point_created`'s `detail.acceptance`, and
-`recovery.promoted` marks the swap): policy change → schema +
-cross-field validation of the candidate policy, then the
-**side-effect-free candidate check** (`check_candidate_generation`,
-SafeMode/DoctorRecord below — not plain `doctor`, which writes) run
-against the candidate generation in its temp directory before the
-swap (never an in-place edit of the live generation, and never
-"promote then check"); config/bootstrap change →
-shadow-evaluation probe set passes on the selected preset/backend
-(routing fallback: candidate validation + acquire verification recorded
-at point creation, shadow result in `routing.shadow_evaluation` before
-the swap); catalog change → manifest hash verification of every catalog
-file; code change (rollback checkout) → schema-version compatibility
-check above. A failed acceptance check aborts the change before
-promotion.
+**Acceptance check per change kind and promotion ordering
+(cycle 5, normative)** (SC-003; the result rides in
+`recovery.point_created`'s `detail.acceptance` as
+`{kind, passed, detail}` with `kind` exactly one of
+`policy_candidate_check` | `shadow_evaluation` |
+`routing_candidate_validation` | `catalog_manifest` |
+`schema_compatibility`, and `recovery.promoted` marks the swap).
+The ordering rule for every flow: **the acceptance check that
+`point_created` records has already passed before the point is
+created, and every remaining gate passes before the swap** — a
+point never records a hoped-for acceptance, and nothing is
+"promote then check".
+- **Policy change** (operator `policy set`/`mode set`, AI
+  `policy_revise`), exact sequence inside the exclusive section:
+  (1) build the candidate generation in its temp directory
+  (copy-forward incl. the `catalog-manifest.json` copy, candidate
+  `policy.json` installed there — never an in-place edit of the
+  live generation); (2) schema + cross-field validation of the
+  candidate policy, then the **side-effect-free candidate check**
+  (`check_candidate_generation`, SafeMode/DoctorRecord below — not
+  plain `doctor`, which writes) against the candidate temp
+  directory; (3) only on candidate-check pass, create+verify the
+  recovery point of the pre-change live state, recording
+  `acceptance {kind: policy_candidate_check, passed: true}` in
+  `recovery.point_created`; (4) swap `current` to the candidate;
+  (5) audit `policy.revised` (then `budget.override` on a budget
+  raise), then `recovery.promoted` (`flow: policy`). A candidate
+  check failure at (2) aborts **before any point is allocated**
+  (no id burned): operator set exits 1 `integrity_failure`, AI
+  revision is refused (`policy.revision_refused`, step consumed,
+  loop replans); nothing live changes. A point failure at (3)
+  aborts before the swap as before (`recovery.point_failed` +
+  `policy.revision_refused`, exit 1 / refused).
+- **Bootstrap**: shadow-evaluation probe set passes on the
+  selected preset/backend, candidate generation built (incl.
+  catalog-manifest copy) and candidate-checked, swap, then the
+  post-selection point records `acceptance {kind:
+  shadow_evaluation, passed: true}`; audit order per AuditEvent.
+- **Routing fallback**: the pre-switch point is created after
+  candidate validation + acquire verification and records
+  `acceptance {kind: routing_candidate_validation, passed:
+  true}`; the shadow result (`routing.shadow_evaluation`) and the
+  candidate-generation check (candidate built incl.
+  catalog-manifest copy, checked in its temp directory) are
+  later gates that must both pass **before the swap** — a failure
+  at either unloads the candidate, reloads the old model, audits
+  `routing.fallback_failed`, and never swaps; `routing.fallback`
+  + `recovery.promoted` (`flow: routing`) follow the swap.
+- **Catalog change** → manifest hash verification of every
+  catalog file (`kind: catalog_manifest`) before the point/swap.
+- **Code change (rollback checkout)** → schema-version
+  compatibility check above (`kind: schema_compatibility`); the
+  target point's own recorded acceptance already passed at its
+  creation.
+A failed acceptance check aborts the change before promotion in
+every flow.
 
 ## DaemonRecord (JSON: `state/daemon.json`) — daemon ownership
 
@@ -951,11 +1327,28 @@ policy value. `llama.cpp`/`vllm` — adapter-managed per-model server
 child on an ephemeral loopback port chosen at `start()`;
 `backend_endpoint` is `null`, no `daemon.json` record is ever written
 (the child is model unload, not daemon ownership), and the daemon
-object reports `endpoint: null`, `pid: null`, `started_by: null`,
-`reachable` = whether that child is currently serving, `startable` =
-binary present and version in range. `mlx`/`stub` — in-process;
+object reports `endpoint: null`, `pid: null`, `started_by: null`
+(the child's actual loopback URL is recorded only in the
+model-lock registry's `resident.endpoint`, ModelLock below, so
+`status`/`doctor` in another process can probe it read-only).
+`mlx`/`stub` — in-process (MLX has no daemon kind, cycle 5);
 `endpoint: null`, `pid: null`, `started_by: null`, `startable:
-false`, `reachable: true` when selected (`stub` is test-only).
+false` (`stub` is test-only).
+**`reachable`/`startable` — exact definitions (cycle 5)** for the
+contracted daemon object (`startable` is true exactly when
+down-but-startable, so `reachable: true` implies `startable:
+false` in every row):
+| Backend | `reachable` | `startable` |
+|---|---|---|
+| `ollama` | a one-off GET of the normalised endpoint's version route answers within 2 s | not reachable **and** `ollama` binary present+executable, version in range, and endpoint host loopback |
+| `llama.cpp` / `vllm` | the model-lock registry verifies a live owner whose `resident.backend_id` is this backend and a one-off GET of `resident.endpoint`'s health route answers within 2 s; no live registry/resident ⇒ `false` | not reachable **and** the server binary (`llama-server`/`vllm`) is present+executable with version in range (the adapter can start its per-model child; no pre-existing daemon is needed or adopted) |
+| `mlx` / `stub` | the model-lock registry verifies a live owner whose `resident.backend_id` is this backend (the model is loaded in that process); otherwise `false` | always `false` — in-process, there is no daemon to start; availability is the package/platform rule (Catalog) |
+| `api` | `null` — never probed by status/doctor | always `false` |
+Selection availability uses the same facts: `ollama` =
+reachable-or-startable as defined; `llama.cpp`/`vllm` = binary +
+version (reachable-or-startable collapses to startable, since the
+child is per-model); `mlx` = package + version + platform;
+`api` = endpoint + credential + `allow_api`; `stub` = test flag.
 `api` daemon object: `endpoint` = normalised policy endpoint or
 `null`, `reachable: null` (status/doctor never probe the API — no
 network call is made to answer), `startable: false`, `started_by:
@@ -967,7 +1360,13 @@ start).
 
 ## Readiness (JSON: `state/readiness.json`) — persisted readiness
 
-`{schema_version, state, reasons[], at, preset_id}` where `state` is
+`{schema_version, state_id, state, reasons[], at, preset_id}` where
+`state_id` is the state-dir identity (RecoveryPoint identity;
+always recorded — derived from the canonical path when first
+written, including a safe-limited record with no config; a
+pre-cycle-5 record missing the field is read as the derived id,
+reported by doctor as an advisory, and rewritten on the next
+readiness write, never an integrity failure on its own), `state` is
 exactly `ready` | `safe-limited`, `reasons[]` is a (possibly empty)
 list of strings, `at` is the timestamp of the write, and `preset_id`
 is the ready preset's id or `null` when `safe-limited`. The file lives
@@ -1007,6 +1406,31 @@ plus the persisted record and the safe-mode overlay separately
 (contracts/cli.md). Run/resume refusals: `unbootstrapped` exit 2,
 `safe-limited`/`safe-mode` exit 3 — and a refused `run` persists **no
 goal** (contracts/cli.md).
+**Readiness combinations — complete table (cycle 5, normative)**.
+Effective readiness and the headline behaviours for every
+combination of persisted record × config × safe-mode overlay
+(`preset mismatch` = a `ready` record whose `preset_id` differs
+from the config's `preset_id`, or whose `state_id` differs from
+the config's — an integrity problem, effective `safe-limited`
+with reason `readiness_preset_mismatch`, never silently ready):
+| Record | Config | Safe-mode | Effective | `run`/`resume` | `doctor` |
+|---|---|---|---|---|---|
+| absent | absent | absent | `unbootstrapped` | exit 2 | exit 2 `not_bootstrapped` (all forms; creates nothing) |
+| absent | absent | present | `safe-mode` | exit 3 `safe_mode`, no goal | works (safe-limited check set); `--clear-safe` can clear it |
+| absent | present | absent | `safe-limited` (`readiness_record_missing`, integrity) | exit 3, no goal | integrity failure, enters safe mode |
+| absent | present | present | `safe-mode` | exit 3 | integrity failure named; safe mode remains |
+| `safe-limited` | absent | absent | `safe-limited` | exit 3 | works, safe-limited check set; `--safe` enters safe mode overlay exit 0; `--stop-daemon` exit 2 `daemon_not_recorded`; `--clear-safe` no-op form (DoctorRecord) |
+| `safe-limited` | absent | present | `safe-mode` (record still safe-limited underneath) | exit 3 | works; `--clear-safe` on zero integrity returns to `safe-limited`, not ready |
+| `safe-limited` | present | either | `safe-limited` (integrity: config beside safe-limited record) | exit 3 | integrity failure; safe mode entered/remains |
+| `ready` | present, preset+state match | absent | `ready` | proceeds | full check set |
+| `ready` | present, preset/state mismatch | either | `safe-limited` (integrity) unless safe-mode present, then `safe-mode` | exit 3, reason named | integrity failure; safe mode entered/remains; bootstrap/rollback rewrites the record |
+| `ready` | absent | either | `safe-limited` (integrity: ready record, no config) unless safe-mode, then `safe-mode` | exit 3 | integrity failure |
+| corrupt | any | either | `safe-limited` (`readiness_record_corrupt`, integrity) unless safe-mode, then `safe-mode` | exit 3, reason named, no goal | integrity failure; bootstrap/rollback is the repair |
+| any | corrupt | either | `safe-limited` (`config_corrupt`, integrity) unless safe-mode, then `safe-mode` | exit 3, no goal | integrity failure (contracts/cli.md corrupt-state table) |
+| any | any | corrupt file | `safe-mode` (fail closed: a corrupt safe-mode record is treated as safe mode present, reason `safe_mode_record_corrupt`) | exit 3 | integrity failure naming the record; `--clear-safe` only once it parses or is removed by a successful bootstrap/rollback |
+Bootstrap and rollback are the repairs that rewrite the record in
+every integrity row; neither is blocked by safe mode or
+safe-limited (their own interlocks still apply).
 
 ## SafeMode / DoctorRecord (JSON: `state/safe-mode.json`, `state/doctor-last.json`)
 
@@ -1035,12 +1459,20 @@ is exactly one of **integrity** or **advisory**, and each reported entry
 is `{check, severity, detail, remedy}`. Integrity checks: catalog
 manifest hashes (mismatch/missing/unlisted file), audit hash-chain
 verification (corrupt non-tail line or hash mismatch), snapshot
-manifest re-hash for every verified recovery point, config/policy
-schema + cross-field validity, readiness record present and valid when
-a config exists, DB `integrity_check`, `current` symlink resolves to a
-complete generation. Advisory checks: daemon down-but-startable,
+re-hash of **every recorded-verified recovery point** — a point in
+state `corrupt` (RecoveryPoint point states) is an integrity
+failure even though it is no longer considered verified; doctor
+never scopes this check to currently-verified points only —
+config/policy
+schema + cross-field validity (incl. the `api_credential_env`
+name rules), readiness record present/valid/preset-and-state
+matching when a config exists, DB `integrity_check`, `current`
+symlink resolves to a complete generation, `state_id` agreement
+between config and readiness. Advisory checks: daemon down-but-startable,
 daemon unreachable/external, model not resident, stale claim awaiting
-reclaim, unverified recovery points present, disk headroom below the
+reclaim, `unverified` (never recorded-verified) recovery points
+present, live generation `catalog-manifest.json` differing from
+the repo manifest, stale/corrupt rebuildable audit index, disk headroom below the
 state ceiling but approaching it, stale pre-bootstrap `policy.json`
 beside a live generation, torn audit tail (doctor truncates it first —
 below — and reports the truncation as an advisory). **Healthy means
@@ -1060,37 +1492,79 @@ plain `doctor` takes the maintenance lock **shared** (wait bound
 nothing — no truncation, no `doctor-last.json`, no audit event), then
 the audit flock for torn-tail truncation, runs checks against the
 generation `current` resolves to under that shared hold (so no swap
-can interleave), clears stale daemon keys under the daemon lock,
-writes `doctor-last.json`, and appends `doctor.checked`. If plain
-doctor finds integrity problems it must enter safe mode, which is a
-state change a shared hold cannot make: it releases shared, acquires
-**exclusive** (wait 120 s; no shared→exclusive upgrade), re-resolves
-`current` and re-runs the integrity checks, and only then writes
-`safe-mode.json` + `recovery.safe_mode_entered`; if the exclusive
-acquisition times out, doctor still exits 1 naming the problems and
-warns safe mode was **not** entered (retry is the operator's move).
+can interleave — **snapshot consistency**: every check in one
+doctor run reads that one resolved generation plus the state files
+as read under the same hold; a check never mixes two generations),
+clears stale daemon keys under the daemon lock. **Ordering of
+`doctor-last.json` vs audit (cycle 5)**: `doctor-last.json` is
+written first (atomically), then `doctor.checked` is appended —
+exactly once per invocation, describing the final check run. If
+the shared-hold checks find no integrity problem, that is the
+final run: write `doctor-last.json`, append `doctor.checked`,
+exit 0. If they find integrity problems, doctor must enter safe
+mode, which a shared hold cannot do: it writes **nothing yet**,
+releases shared, acquires **exclusive** (wait 120 s; no
+shared→exclusive upgrade), re-resolves `current` and **re-runs
+the integrity checks** under the exclusive hold, and the recheck
+is the final run: if the recheck is clean (the fault was repaired
+concurrently), no safe mode is entered, `doctor-last.json` +
+`doctor.checked` record the clean recheck, exit 0; if problems
+remain, it writes `safe-mode.json`, then `doctor-last.json`, then
+appends `doctor.checked` followed by
+`recovery.safe_mode_entered`, exit 1. If safe mode is already
+present, its `entered_at`/`entered_by`/`reason` are left
+unchanged and no duplicate `safe_mode_entered` is appended. If
+the exclusive acquisition times out, doctor writes
+`doctor-last.json` from the shared-hold results and appends
+`doctor.checked` (audit flock), still exits 1 naming the
+problems, and warns in `warnings[]` that safe mode was **not**
+entered (retry is the operator's move).
 `doctor --safe` takes **exclusive** from the start (wait 120 s, else
 exit 2 writing nothing), truncates a torn tail, runs checks, writes
 `safe-mode.json` (`entered_by: operator`) regardless of the check
-result, writes `doctor-last.json`, audits `doctor.checked` +
-`recovery.safe_mode_entered`, and exits 0 (safe mode applied) with
-`healthy` reporting the checks honestly. `doctor --clear-safe` takes
-**exclusive** (wait 120 s, else exit 2, safe mode untouched),
+result — if safe mode is already present the original record is
+kept and no duplicate event is appended — writes `doctor-last.json`,
+audits `doctor.checked` then `recovery.safe_mode_entered` (when
+newly entered), and exits 0 (safe mode applied) with
+`healthy` reporting the checks honestly. It works in safe-limited
+and in safe-mode-without-config (Readiness table); truly
+unbootstrapped (no config, no readiness record, no safe-mode
+record) it exits 2 `not_bootstrapped` and creates nothing.
+`doctor --clear-safe` takes **exclusive** (wait 120 s, else exit 2, safe mode untouched),
 truncates, checks, and clears `safe-mode.json` + audits
-`recovery.safe_mode_cleared` only on zero integrity problems
-(exit 0); on any integrity problem it exits 1 and safe mode remains;
-with no safe mode present it is a no-op exit 0 after checks.
+`doctor.checked` then `recovery.safe_mode_cleared` only on zero integrity problems
+(exit 0); on any integrity problem it exits 1 and safe mode remains.
+**With no safe mode present (cycle 5)** it is not a silent no-op:
+it still runs the full checks, writes `doctor-last.json`, and
+audits `doctor.checked`; exit 0 when healthy, and on an integrity
+problem it behaves like plain doctor — enters safe mode
+(`entered_by: doctor`, `recovery.safe_mode_entered` after
+`doctor.checked`) and exits 1, because the exclusive hold it
+already has is exactly what safe-mode entry needs. Clearing safe
+mode over a safe-limited record returns effective readiness to
+`safe-limited`, never to ready.
 `doctor --stop-daemon` takes **exclusive** (wait 120 s, else exit 2,
 daemon untouched) so no claim can start a goal against the daemon
-between the active-goal check and the kill: inside the lock it
-re-resolves `current`, reads the config's backend@endpoint, refuses
-exit 2 `goal_active` if a goal is `planning`/`running` in this state
-dir, exit 2 `daemon_external` for a reachable daemon with no record
-here, exit 2 `daemon_not_recorded` when no Teli-started record exists
-for the current backend@endpoint; otherwise it verifies pid + start
-time, SIGTERMs the daemon, waits up to 10 s, SIGKILLs if still
-alive, clears that one map key under the daemon lock, and audits
-`backend.daemon_stopped`.
+between the active-goal check and the kill. **Eligibility first
+(cycle 5)**: inside the lock it re-resolves `current`, reads the
+config's backend@endpoint, and refuses — exit 2 `goal_active` if a
+goal is `planning`/`running` in this state dir, exit 2
+`daemon_external` for a reachable daemon with no record here,
+exit 2 `daemon_not_recorded` when no Teli-started record exists
+for the current backend@endpoint (including safe-limited/no-config,
+where there is no backend at all) — **before** running checks or
+writing `doctor-last.json`/`doctor.checked` (a torn-tail truncation
+already performed stands and is audited). On the success path it
+then runs the full checks (snapshot-consistent, as plain doctor),
+verifies pid + start time, SIGTERMs the daemon, waits up to 10 s,
+SIGKILLs if still alive, clears that one map key under the daemon
+lock, writes `doctor-last.json`, and audits `doctor.checked` then
+`backend.daemon_stopped`. `healthy` reports the checks honestly:
+exit 0 only when the daemon was stopped **and** zero integrity
+problems were found; if integrity problems exist the daemon is
+still stopped, safe mode is entered under the same exclusive hold
+(`recovery.safe_mode_entered` after `doctor.checked`), and the
+exit is 1 with the doctor object.
 **Candidate acceptance check (cycle 4, normative)**:
 `check_candidate_generation(candidate_dir, catalog_dir)` is a pure,
 side-effect-free function in the recovery core — it reads only the
@@ -1101,8 +1575,12 @@ appends audit. Its candidate-scoped check list is exactly: candidate
 `config.json`/`policy.json`/`host-profile.json` schema validity,
 policy cross-field rules, candidate `teli.db` `integrity_check` and
 row `schema_version` support, candidate `catalog-manifest.json`
-equality with the repo catalog manifest, and (for a snapshot-copy
-candidate) snapshot manifest re-hash. Pre-existing live-state checks
+equality with the repo catalog manifest for copy-forward
+candidates (a rollback snapshot-copy candidate instead retains
+its snapshot manifest, checked by re-hash — an older catalog is
+not a candidate failure), and (for a snapshot-copy
+candidate) snapshot manifest re-hash. A candidate missing
+`catalog-manifest.json` fails the check. Pre-existing live-state checks
 (audit chain, readiness record, safe-mode overlay, daemon
 reachability, older recovery points, stale claims) are **not**
 candidate checks and cannot fail a candidate. Plain `doctor` reuses
@@ -1111,8 +1589,8 @@ live-only checks plus its writes.
 **Doctor in safe-limited (cycle 4)**: with a `safe-limited` readiness
 record and no config, doctor still runs: integrity checks are catalog
 manifest hashes, audit chain (if an audit log exists), readiness
-record validity, and snapshot re-hash for any considered-verified
-point; absent config/DB/`current` is the expected safe-limited shape,
+record validity, and snapshot re-hash for every
+recorded-verified point (a `corrupt` point is integrity here too); absent config/DB/`current` is the expected safe-limited shape,
 not an integrity problem; the daemon object is `null` and daemon
 reachability is not checked. A corrupt readiness record, or a config
 present beside a safe-limited record, is integrity (Readiness
@@ -1124,8 +1602,15 @@ One resident local model (FR-009). Ownership is an `flock` on
 `model-lock.lock` held for the whole residency/switch; the registry
 file is `{schema_version, owner_pid, owner_start_time, goal_id,
 claim_generation, resident, acquired_at, updated_at}` where
-`resident` is `{model_id, digest, backend_id, context_tokens}` or
-`null` exactly during an unload→load transition (cycle 4). The owner
+`resident` is `{model_id, digest, backend_id, context_tokens,
+endpoint}` or
+`null` exactly during an unload→load transition (cycle 4).
+`resident.endpoint` (cycle 5) is the adapter-managed child's
+loopback URL for `llama.cpp`/`vllm` and `null` for every other
+backend; it exists so `status`/`doctor` can compute
+`reachable` exactly (DaemonRecord) without owning the child.
+Every field is cited as `ModelLock.<field>` in tasks.md
+(`ModelLock.resident.model_id` etc. for the nested record). The owner
 writes the registry atomically on acquire, on every resident
 transition (`current → null → candidate` during a routing switch,
 same owner throughout — the lock is never released between unload and
