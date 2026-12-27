@@ -142,21 +142,21 @@ the contracts; the CLI is the only external surface. Analyze remediation
 (2026-12-27) added the shadow-evaluation admission gate (III), the
 deterministic backend-selection algorithm (VI/R-03), normative classifier
 rules (V/R-08), and the resume path (FR-019) without changing scope.
-Remediation round 2 (2026-12-27, second analyze) hardened the classifier
+Further remediation hardened the classifier
 (allowed-option lists; Teli's own checkout destructive to write — SC-007),
 completed the queue/pause/resume lifecycle, specified cross-process
 locking/claim mechanics, and bounded shadow evaluation, still without
-changing scope. Remediation cycle 1 (analyze round 3) stated the trusted-
+changing scope. Further remediation stated the trusted-
 workspace threat model explicitly (softening SC-007 "by construction"
 wording), added stale-claim reclaim, bootstrap/rollback/policy interlocks,
 backend/probe catalog data, and classifier/lifecycle/policy-surface edges.
-Remediation cycle 2 (analyze round 4) defined daemon availability/
+Further remediation defined daemon availability/
 ownership, claim fencing, the maintenance lock, classifier option
 closure, lifecycle exit codes, recovery-point layout/reconciliation,
 API/stub catalog records, routing fallback, policy cap semantics, the
 closed audit event list, exact validator fit formulas, and
-pre-bootstrap behaviour, still without changing scope. Remediation
-cycle 3 (analyze round 5) made routing fallback executable in order
+pre-bootstrap behaviour, still without changing scope. Further
+remediation made routing fallback executable in order
 (unload → load → shadow → reload-old on failure, model-lock transfer,
 re-resolve-per-write, brief exclusive maintenance sections with a
 deadlock-free lock protocol), extended maintenance-lock coverage to
@@ -169,8 +169,8 @@ keyed daemon
 ownership by backend@endpoint, defined generation copy-forward and
 pre-bootstrap policy adoption, pinned JSON error/nullability shapes,
 persisted consumed counters, ordered rollback with compensating
-actions, and canonical audit hashing — still without changing scope. Remediation
-cycle 4 (analyze round 6) made recovery-point identity monotonic
+actions, and canonical audit hashing — still without changing scope.
+Further remediation made recovery-point identity monotonic
 outside any restored DB (scan DB + snapshots + git tags + audit under
 the exclusive lock, ids never reused, snapshot self-row
 `verified=false` reconciled against the audit-recorded manifest
@@ -184,7 +184,7 @@ per-command JSON outcome-vs-error shapes, daemon endpoint provenance,
 credential-assignment closure, the missing audit events and
 budget-override grant path, tier-match precedence, the multi-GPU
 formula, and capability cross-validation — still without changing
-scope. Remediation cycle 5 (analyze round 7) scoped recovery-point
+scope. Further remediation scoped recovery-point
 tags to the state dir (`teli-rp-<state_id>-S<n>`, foreign/legacy
 tags ignored), split point states into verified/corrupt/unverified
 with doctor re-hashing every recorded-verified point, completed
@@ -198,8 +198,8 @@ state to per-command JSON outcomes, completed the readiness
 combinations and doctor-form semantics, completed catalog
 cross-validation, made capability `unavailable` computed, and
 pinned the writer-matrix stores (resume-jump counter, generation
-ids, audit index) — still without changing scope. Remediation
-cycle 6 (analyze round 8, final under the cycle cap) required
+ids, audit index) — still without changing scope. Further remediation
+required
 catalog completeness (exact capability set, non-empty ProbeSet
 with all three kinds, structural-vs-complete validation tiers
 reconciling the T004 skeleton), added corrupt-state paths to
