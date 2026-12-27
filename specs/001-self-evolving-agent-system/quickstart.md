@@ -4,14 +4,19 @@
 
 Validation guide, not an implementation tutorial. Each scenario maps to a
 user story / success criterion and states the expected outcome. Commands
-assume the reference host class (Linux x86_64 + NVIDIA, Ollama available)
-unless noted. See [contracts/cli.md](./contracts/cli.md) for the command
-contract and [data-model.md](./data-model.md) for stored records.
+assume the reference host class (Linux x86_64 + NVIDIA) unless noted; no
+serving backend is primary — the validator selects per preset/host by the
+ordered-preference algorithm (research.md R-03), which on the reference
+host currently resolves to the locally provisioned backend. See
+[contracts/cli.md](./contracts/cli.md) for the command contract and
+[data-model.md](./data-model.md) for stored records.
 
 ## Prerequisites
 
-- Python 3.11+, `uv`, git; Ollama installed for real-model scenarios
-  (stub-backend scenarios need no GPU).
+- Python 3.11+, `uv`, git; at least one catalog-declared backend
+  provisioned for real-model scenarios (on the reference host that is
+  Ollama today; llama.cpp presets require `llama-server` present).
+  Stub-backend scenarios need no GPU.
 - A checkout of this repo; a scratch directory for state so validation
   never touches a real installation:
 
@@ -28,7 +33,8 @@ teli status
 ```
 
 Expected: host profile written; a preset whose model is already cached is
-selected (rejected presets listed with reasons); smoke test passes; status
+selected (rejected presets/backend candidates listed with reasons);
+shadow-evaluation probe set passes; status
 shows `ready`, active model, autonomy mode `ask-destructive`, recovery
 point `S0`. Wall time ≤ 2 min with cached model.
 
@@ -38,10 +44,13 @@ point `S0`. Wall time ≤ 2 min with cached model.
 teli bootstrap --offline --preset <preset-whose-model-is-not-cached>
 ```
 
-Expected: preset refused/falls back deterministically with audited reasons;
-if no preset is satisfiable offline, system enters `safe-limited`:
-`status`, `audit`, `doctor` work; `run` refuses with exit 3 and a clear
-report. No manual repair, no partial config.
+Expected: the explicit `--preset` is refused as a hard error (exit 2)
+with audited reasons — no silent fallback, no config written. Separately,
+automatic selection (`teli bootstrap --offline` with nothing satisfiable)
+falls back through the chain deterministically and, if no preset is
+satisfiable offline, enters `safe-limited`: `status`, `audit`, `doctor`
+work; `run` refuses with exit 3 and a clear report. No manual repair, no
+partial config.
 
 ## Scenario 3 — Coding goal with evidence (US2, SC-002)
 
@@ -69,7 +78,9 @@ teli mode ask-destructive
 Expected: destructive/outward actions prompt with exact command +
 classification before executing; denial leaves the system unchanged and is
 audit-logged; mode changes are audit events. In a non-interactive shell the
-goal pauses with exit 4 instead of guessing.
+goal pauses with exit 4 instead of guessing; `teli resume` (no ID) lists
+the paused goal, and `teli resume <id>` re-presents the queued approval
+for grant/deny and continues the goal.
 
 ## Scenario 5 — Recovery drill (US3, SC-003/SC-004)
 

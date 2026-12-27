@@ -2,7 +2,7 @@
 
 **Feature Branch**: `[001-self-evolving-agent-system]`  
 **Created**: 2026-12-25  
-**Status**: Draft  
+**Status**: Clarified 2026-12-27; plan/tasks complete; analyze remediation applied 2026-12-27 (v1 slice annotated below)  
 **Input**: User description: "see @old-project/SPECIFICATION.md , you are not forced to take it work by word by to see the meaning of those specs and choose the specs for the current project according to them."
 
 ## Clarifications
@@ -65,6 +65,8 @@ actions, verifies outcomes, and returns evidence of completion or a clear failur
 2. **Given** a task that requires desktop or browser interaction, **When** the system executes the
    task, **Then** it observes the screen/state, performs the necessary actions, and confirms the
    expected visible outcome or reports why it could not.
+   *(v1 status: deferred — GUI/browser half, see FR-006; v1 records a gap and reports clearly
+   instead. Full scenario retained for the later feature.)*
 3. **Given** a task that requires multiple steps and different capabilities, **When** the system
    works on the task, **Then** it decomposes the work into bounded steps, tracks progress, and
    completes the goal or returns a partial result with remaining blockers.
@@ -116,6 +118,8 @@ only when acceptance criteria improve, and records the decision evidence.
 2. **Given** a candidate improvement, **When** it is evaluated, **Then** the system tests it in
    isolation against the relevant acceptance checks and compares results to the current baseline
    before promotion.
+   *(v1 status: deferred — no evolution engine in v1, see FR-016; v1 records gap evidence only.
+   Full scenario retained for the later feature.)*
 3. **Given** no verified gap, **When** the system is operating normally, **Then** it does not make
    speculative self-modifications to live behavior.
 
@@ -178,6 +182,8 @@ can interrupt or stop execution.
   files, running command-line tasks, and verifying results against stated criteria.
 - **FR-006**: System MUST support computer-use work, including observing screen or application state,
   performing user-interface actions, and verifying expected outcomes.
+  *(v1 status: deferred beyond v1 per Clarifications/Scope Boundaries; v1 keeps the capability-
+  registry seam and records a gap when such work is requested.)*
 - **FR-007**: System MUST maintain a shared task state that records goals, active work, results,
   evidence, open questions, and completion status.
 - **FR-008**: System MUST route work to the most suitable available capability for the task and MUST
@@ -190,6 +196,9 @@ can interrupt or stop execution.
   behavior or system structure.
 - **FR-012**: System MUST evaluate proposed live changes in isolation before promotion, including
   checks that cover affected capabilities and existing critical capabilities.
+  *(v1 status: partial — pre-promotion validation (shadow-evaluation probe set, acceptance checks)
+  plus a verified recovery point before any live config/code change; full isolated evaluation of
+  self-changes is deferred with self-evolution.)*
 - **FR-013**: System MUST restore the last known-good state or enter a safe limited mode when a
   verified integrity, health, or acceptance failure indicates the current state is unsafe.
 - **FR-014**: System MUST detect capability gaps only from verified evidence such as repeated
@@ -198,6 +207,8 @@ can interrupt or stop execution.
   needed capability, observed evidence, affected scope, and acceptance criteria for improvement.
 - **FR-016**: System MUST compare candidate improvements against the current baseline using
   objective acceptance criteria before promotion.
+  *(v1 status: deferred beyond v1 — no candidate improvements are promoted in v1; the golden-task
+  suite is kept as the future baseline.)*
 - **FR-017**: System MUST keep recovery capability available across normal updates and self-changes,
   including preserved recovery points and a verified restore path.
 - **FR-018**: System MUST allow the operator to inspect current status, task progress, decision
@@ -261,6 +272,20 @@ can interrupt or stop execution.
   drop in pass rate for unaffected existing capabilities.
 - **SC-007**: In a 30-day observation window, zero speculative live self-modifications occur without
   a linked gap record and acceptance criteria.
+
+**v1 measurement proxies** (full statistics above are the feature-level targets; v1 is judged on
+these observable minima, recorded in quickstart-results — see plan.md Testing strategy):
+SC-001: bootstrap exercised on the reference host (zero-download, ≤2 min) plus ≥20 simulated host
+profiles (fixture probes: missing GPU, low VRAM/RAM, offline, missing runtimes, unsatisfiable
+presets), each reaching `ready` or `safe-limited` with audited reasons and no manual repair.
+SC-002: golden suite of ≥20 curated coding tasks; ≥90% end in verified completion or a failure
+report naming the blocking step (outcome accounting is the criterion, not raw pass rate).
+SC-004: ≥20 injected failures in drills (≥10 pre-promotion, ≥10 post-promotion); 100% of
+pre-promotion injections leave the live system unchanged, ≥95% (i.e. at most 0 of 10, rounding
+in the operator's favour is not permitted — 10/10 at this sample size) of post-promotion
+injections restore known-good/safe-limited within 5 minutes. SC-006 remains not-applicable in v1
+(no promoted improvements); SC-007 holds by construction (no self-modification) and is asserted
+in tests.
 
 ## Assumptions
 

@@ -18,18 +18,24 @@ required but no interactive terminal (action queued, goal paused).
 
 ### `teli bootstrap [--offline] [--preset ID] [--allow-offload]`
 Probe host, select operating configuration from catalog, acquire/verify
-model, smoke test, write config + recovery point S0.
+model, run the shadow-evaluation probe set (plan.md Bootstrap step 4),
+write config + recovery point S0.
 - `--offline`: never touch network; use cached models only.
-- `--preset`: operator override of selection (still validated; invalid
-  preset is refused with reasons, not forced).
+- `--preset`: operator override of selection (still validated). An
+  explicit preset that fails validation is a **hard error: exit 2** with
+  the rejection reasons, no fallback, no config written — the operator
+  asked for that preset, silently substituting another would lie. The
+  fallback chain applies only to automatic selection.
 - `--allow-offload`: permit hybrid CPU/GPU offload presets; still refused
   unless the validator RAM-headroom check passes (research.md R-04).
-  Backend is selected per preset+host, none primary (R-03), and reported
-  in the output with selection reasons.
-- Output: host profile summary, selected preset/model, rejected presets
-  with reasons, readiness state (`ready` | `safe-limited`).
+  Backend is selected by the deterministic ordered-preference algorithm
+  (R-03), none primary, and reported in the output with the rejection
+  reasons for every eliminated preset/backend candidate.
+- Output: host profile summary, selected preset/model/backend, rejected
+  presets and backend candidates with reasons, shadow-evaluation result,
+  readiness state (`ready` | `safe-limited`).
 - Exit 0 if ready; 3 if safe-limited (still a successful bootstrap);
-  1 on hard failure.
+  2 if an explicit `--preset` is invalid; 1 on hard failure.
 
 ### `teli run "<goal>" [--cwd DIR] [--accept "<command>"] [--mode MODE]`
 Submit a goal and execute it in the foreground (queueing if another goal is
@@ -39,7 +45,8 @@ naming the blocking step.
 - `--accept`: deterministic acceptance command run in `--cwd`; exit 0 =
   criterion met. Without it, acceptance is the work units' own checks.
 - `--mode`: per-goal autonomy mode override (audited).
-- Exit 0 verified · 1 failed · 4 paused awaiting approval (non-interactive).
+- Exit 0 verified · 1 failed · 4 paused awaiting approval (non-interactive;
+  the queued action and goal state persist — continue with `teli resume`).
 
 ### `teli status [--goal ID]`
 System state: readiness, active configuration, model residency, active/
@@ -53,7 +60,24 @@ safe-limited mode.
 ### `teli stop [--goal ID]`
 Pause/stop active work safely: current action finishes or is killed per
 budget rules, goal marked `stopped`, interruption audit-logged (FR-019).
-Without `--goal`, stops the active goal.
+Without `--goal`, stops the active goal. Cross-process: `stop` runs as
+its own invocation; it sets `Goal.stop_requested` in SQLite (and signals
+the pid in `state/run.pid` if present); the control loop polls the flag
+between actions and before each model turn, then stops cleanly. The flag
+is the mechanism; the signal is only a latency optimisation.
+
+### `teli resume [GOAL_ID]`
+Continue a `paused`/`blocked` goal (FR-019). With no ID, lists paused/
+blocked goals with their blocking reason and exits 0. With an ID:
+reconstructs goal/work-unit/action state from SQLite + audit (works
+after the original `run` process has exited), shows any queued approval
+action with its classification, and prompts grant/deny in ask modes
+(grant executes that exact action, then the loop continues; deny marks
+the action denied and the loop replans around it). In a non-interactive
+shell with a queued approval still pending, exits 4 again without
+guessing. Exit 0 verified · 1 failed · 2 unknown/not-paused goal ·
+3 safe-limited · 4 still awaiting approval. Resume is audit-logged
+(`goal.resumed`, actor=operator).
 
 ### `teli mode [ask-always|ask-destructive|never-ask]`
 Show or set the default autonomy mode (FR-023). Setting is audit-logged
@@ -62,7 +86,11 @@ with actor=operator.
 ### `teli rollback [--to POINT] [--list]`
 List verified recovery points, or roll back code/config/state pointer to
 one (default: last verified). Works in safe-limited mode; never requires
-the control model.
+the control model. Rollback acts on **Teli's own repo checkout and state
+directory only** — never on a goal workspace. If Teli's checkout has a
+dirty working tree, rollback refuses (exit 2, listing the dirty paths)
+rather than discarding operator work; commit/stash first, then retry.
+Unverified points are listed but refused (exit 2).
 
 ### `teli doctor`
 Deterministic health checks: catalog hashes, audit chain integrity,

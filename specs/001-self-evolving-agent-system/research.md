@@ -44,25 +44,46 @@ models already cached, no standalone `llama-server`.
 
 ## R-03 Serving backends: none primary, chosen per preset/host — amended 2026-12-27
 
-- **Decision**: No backend is primary. Each catalog preset names the
-  backend(s) it can run on (Ollama, llama.cpp, vLLM, MLX, remote API);
-  bootstrap/validator selects, per host and preset, whichever backend is
-  best for that combination (installed/available, fits VRAM/RAM, supports
-  the needed features such as hybrid offload or KV-cache control), and
-  records the choice + evidence in the audit log. All backends implement
-  one adapter contract (`start/chat/stop/metrics`); the control loop never
-  knows which backend is underneath. Adapters are implemented as presets
-  need them: Ollama and llama.cpp first (both relevant on Linux/NVIDIA;
-  llama.cpp for fine-grained offload/KV control, Ollama for zero-setup
-  model management), vLLM/MLX/API by the same contract when a host profile
-  or preset calls for them.
+- **Decision**: No backend is primary. Each catalog preset declares
+  `eligible_backends[]` as an **ordered preference list** (Ollama,
+  llama.cpp, vLLM, MLX, remote API — order is the preset author's
+  declared preference for that preset, e.g. hybrid-offload presets list
+  llama.cpp first for layer-split/KV control, simple VRAM-resident
+  presets may list Ollama first for zero-setup model management, Apple
+  presets MLX, big-GPU presets vLLM). Selection is a deterministic
+  algorithm, not a judgement call: the validator walks the preset's
+  ordered list and eliminates backends that fail, in order, (1) policy
+  (`allow_api` for remote API, `allow_offload` for hybrid presets),
+  (2) availability (runtime probed present / API reachable), (3) memory
+  fit (VRAM, and RAM headroom for offload per R-04), (4) required
+  features (`runtime_requirements`); the **first surviving backend
+  wins**. Same catalog + same host profile + same policy therefore
+  always yields the same backend. Every eliminated candidate and its
+  rejection reason is recorded in
+  `OperatingConfiguration.selection_trail[]` and the audit log. All
+  backends implement one adapter contract (`start/chat/stop/metrics`);
+  the control loop never knows which backend is underneath. Adapters
+  are implemented as presets need them: Ollama and llama.cpp first,
+  vLLM/MLX/API by the same contract when a host profile or preset
+  calls for them.
+- **Provisioning (v1)**: the reference host has Ollama installed and no
+  `llama-server`, so reference-tier presets declare `eligible_backends:
+  [ollama]` only until llama.cpp provisioning exists — the validator
+  must never select a backend bootstrap cannot actually start. The
+  llama.cpp adapter is still built and tested against stub/fixtures,
+  and the probe detects `llama-server` when present; hybrid-offload
+  presets declare `[llama.cpp]` and are selectable only on hosts where
+  it is provisioned. When a preset declares llama.cpp, its GGUF weights
+  are acquired exactly like any catalog model: budgeted download (or
+  local cache hit), SHA-256 digest verified against the catalog record
+  before first load, never loaded unverified (FR-020).
 - **Rationale**: Operator direction (2026-12-27): no backend primary, all
-  used as needed where one is better than another. This is Principle VI
-  (no lock-in, interchangeable implementations) applied literally, and it
-  pairs with R-04: hybrid-offload presets may prefer llama.cpp, simple
-  VRAM-resident presets may prefer Ollama, Apple hosts MLX, big-GPU hosts
-  vLLM. Selection is deterministic catalog/validator logic, not model
-  judgment, so it stays testable.
+  used as needed where one is better than another. "Better" is encoded
+  once, reviewably, as the preset's ordered preference list — not
+  re-decided at runtime — which is Principle VI (no lock-in,
+  interchangeable implementations) applied literally while keeping
+  selection deterministic catalog/validator logic, not model judgment,
+  so it stays testable (amended after analyze finding A1/E2).
 - **Alternatives**: Ollama-only v1 (rejected by operator — convenience on
   the reference host does not justify a primary); building on an existing
   agent harness (opencode etc.) — rejected: Teli owns its control loop and
@@ -144,7 +165,16 @@ models already cached, no standalone `llama-server`.
 - **Decision**: The model proposes typed actions (shell / file-edit /
   network / system envelopes); a rule-based classifier labels each
   routine/destructive/irreversible/outward; autonomy mode decides whether
-  to ask. The model never self-classifies.
+  to ask. The model never self-classifies. Shell payloads are parsed, not
+  pattern-matched as strings: tokenise, split compound commands, classify
+  every segment (worst classification wins), resolve all paths against
+  the goal workspace, and default unknown executables to
+  destructive/outward (ask). The full rules-v1 specification, including
+  the routine allowlist and adversarial cases, is normative in
+  contracts/task-result.md (amended after analyze finding A2 — "test/build
+  commands are routine" alone was a bypass: test runners execute workspace
+  code, so they are routine only inside the workspace with no network
+  flags, and anything unparseable asks).
 - **Rationale**: FR-023 modes are only meaningful if classification is not
   negotiable by the thing being gated (Principle V). Typed envelopes also
   make audit records and golden-task assertions precise.

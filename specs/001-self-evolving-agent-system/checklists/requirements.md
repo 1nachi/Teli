@@ -1,6 +1,6 @@
 # Specification Quality Checklist: Self-Evolving Computer-Use Agent System
 
-**Purpose**: Validate specification completeness and quality before proceeding to planning
+**Purpose**: Validate specification completeness and quality before proceeding to planning (revisited after clarify/plan/tasks/analyze, 2026-12-27)
 **Created**: 2026-12-25
 **Feature**: [spec.md](../spec.md)
 
@@ -24,7 +24,7 @@
 
 ## Feature Readiness
 
-- [x] All functional requirements have clear acceptance criteria
+- [x] All functional requirements have clear acceptance criteria (v1-deferred FR-006/FR-016 and partial FR-012 are annotated in spec.md with v1 status; their full acceptance scenarios belong to later features)
 - [x] User scenarios cover primary flows
 - [x] Feature meets measurable outcomes defined in Success Criteria
 - [x] No implementation details leak into specification
@@ -34,4 +34,4 @@
 - Validation pass 1: all items pass.
 - The spec intentionally abstracts implementation-level details from `old-project/SPECIFICATION.md` (specific models, commands, file paths, JSON schemas, runtimes) into capability- and outcome-based requirements aligned with the project constitution.
 - No [NEEDS CLARIFICATION] markers were required; reasonable defaults were recorded in Assumptions.
-- Spec is ready for `/speckit.clarify` or `/speckit.plan`.
+- Clarify, plan, tasks, and analyze completed 2026-12-27; analyze findings remediated in docs (classifier rules, resume path, deterministic backend selection, shadow-evaluation admission, documented constitution deviations). Spec is ready for `/speckit.implement`.

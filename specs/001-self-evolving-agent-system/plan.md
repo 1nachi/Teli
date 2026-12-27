@@ -92,29 +92,52 @@ system; see Scope & deferrals.
 |---|---|---|---|
 | I. Mission-Governed AI Operational Authority | Operator mission governs; defaults are defaults, not cages | Autonomy mode, budgets and policy live in a versioned policy file the AI may revise with audited justification; nothing in v1 hard-codes a policy the operator/AI cannot change | PASS |
 | II. Reversibility and Verified Recovery (Default) | Changes reversible, proven before promotion | Recovery points (git tag + state snapshot, hash-verified) before any live config/code change; restore drill is part of the test suite, not an aspiration | PASS |
-| III. Evidence-Driven, Need-Based Evolution (Default) | No speculative self-modification | v1 ships **no** self-evolution; it ships the evidence substrate (audit, gap records as data) evolution will later consume. SC-007 holds trivially | PASS |
-| IV. Lagged Repair Ratchet (Default) | Repair trails live system, slots preserved | v1 implements slots + preserved recovery points + deterministic recovery core, but **not** the full lag-2 ratchet/qualification suite — nothing self-modifies yet, so there is no ratchet to lag. Deferred explicitly, seam kept | PASS (scoped) |
+| III. Evidence-Driven, Need-Based Evolution (Default) | No speculative self-modification; no model admitted on published scores alone — host constraints + local shadow evaluation required | v1 ships **no** self-evolution; it ships the evidence substrate (audit, gap records as data) evolution will later consume. SC-007 holds trivially. Model admission at bootstrap requires the local **shadow-evaluation probe set** (Bootstrap step 4: structured-output, tool-call format, short coding task with deterministic check; results audited; failure → next preset), not published scores or a bare smoke test | PASS |
+| IV. Lagged Repair Ratchet (Default) | Repair trails live system by ≥2 verified generations, slots preserved, qualification suite | v1 implements slots + preserved recovery points + deterministic recovery core, but **not** the full lag-2 ratchet/qualification suite — nothing self-modifies yet, so there is no ratchet to lag | **DEVIATION (documented, approved)** — see below |
 | V. Deterministic Safety, AI Judgment (Default) | Safety in code, judgment in model | Probe, catalog validation, approval classifier, budgets, model lock, snapshot/rollback are deterministic and unit-tested; model does planning, coding, diagnosis | PASS |
-| VI. Portable, Offline-First, No Lock-In (Default) | Probe-then-select from curated catalog; interchangeable backends | Catalog + deterministic validator; serving behind an adapter interface, no backend primary; catalog/validator picks per preset+host; fully usable offline once models are cached | PASS |
+| VI. Portable, Offline-First, No Lock-In (Default) | Probe-then-select from curated catalog; interchangeable backends; every ability maintains a pool of candidates with fallbacks | Catalog + deterministic validator; serving behind an adapter interface, no backend primary, ordered-preference selection (R-03); fully usable offline once models are cached. Per-ability candidate **pools** are not built in v1: one control model with preset-level fallback | **DEVIATION (documented, approved)** for pools — see below; rest PASS |
 | VII. Stewardship, Legibility, Simplicity (Default) | Bounded resources, auditable, simplest mechanism | Download/disk/time/step budgets enforced in code; every generation a reviewable git diff; stdlib-first dependencies; license metadata in catalog records | PASS |
 
-No unjustified violations. Complexity Tracking is therefore empty; scoped
-items (IV) are deferrals, not violations, and are listed under Scope.
+**Documented deviations** (constitution governance: deviations from
+defaults documented with evidence, scope, and rollback/recovery impact;
+operator-approved 2026-12-27 via the clarified v1 scope — bootstrap +
+coding/terminal goals + audit/rollback basics, GUI and self-evolution
+deferred):
+- **Principle IV (lagged ratchet)**: scope = v1 only, until self-
+  modification exists. Evidence: v1 has no generations of self-change to
+  lag; slots, verified recovery points, drills, and the deterministic
+  recovery core are built now. Rollback impact: none negative — rollback
+  to verified points is fully implemented; what is missing is only the
+  lag/qualification machinery for a threat (bad self-modification) v1
+  cannot produce. Revisit when evolution lands (later feature).
+- **Principle VI (per-ability pools)**: scope = v1 only. Evidence: 8 GiB
+  VRAM admits one resident model; pools would be catalog fiction.
+  Fallback exists at preset level (smaller model) and routing threshold
+  is defined (data-model.md). Rollback impact: none. Revisit with
+  multi-model/API pools.
+No other violations. Complexity Tracking records these two deviations;
+they are deferrals with rationale, not silent non-compliance.
 
-**Post-design re-check (after Phase 1 artifacts)**: PASS, unchanged. The
-data model keeps policy/autonomy as data (I), recovery points as first-class
-verified entities (II, IV-seam), gap records without an evolution engine
-(III), deterministic classifiers in contracts (V), catalog records with
-license/digest/provenance (VI, VII). No new complexity was introduced by the
-contracts; the CLI is the only external surface.
+**Post-design re-check (after Phase 1 artifacts)**: PASS with the two
+documented deviations above, unchanged by design. The data model keeps
+policy/autonomy as data (I), recovery points as first-class verified
+entities (II, IV-seam), gap records without an evolution engine (III),
+deterministic classifiers in contracts (V), catalog records with
+license/digest/provenance (VI, VII). No new complexity was introduced by
+the contracts; the CLI is the only external surface. Analyze remediation
+(2026-12-27) added the shadow-evaluation admission gate (III), the
+deterministic backend-selection algorithm (VI/R-03), normative classifier
+rules (V/R-08), and the resume path (FR-019) without changing scope.
+Terminology note: constitution "repair kernel" = this plan's "recovery
+core"; constitution text is unchanged (amendment is the operator's call).
 
 ## Architecture (v1 vertical slice)
 
 ```
                         ┌────────────────────────────────────────────┐
   operator ── CLI ────► │ teli (typer)                               │
-                        │  bootstrap | run | status | audit | stop   │
-                        │  mode | rollback | doctor                  │
+                        │  bootstrap | run | resume | status | audit │
+                        │  stop | mode | rollback | doctor           │
                         └───────┬──────────────────────┬─────────────┘
                                 │                      │
                      ┌──────────▼─────────┐   ┌────────▼───────────────┐
@@ -137,7 +160,7 @@ contracts; the CLI is the only external surface.
                  └──────────────────────┘   │ profiles, checksums    │
                                             └────────────────────────┘
   bootstrap: probe → host profile → deterministic catalog selection →
-             validator → acquire/verify model → smoke test → ready
+             validator → acquire/verify model → shadow evaluation → ready
              (any failure → next preset → safe-limited mode)
 ```
 
@@ -146,19 +169,27 @@ contracts; the CLI is the only external surface.
 ```text
 pyproject.toml
 catalog/
-  manifest.json          # catalog version + per-file SHA-256
+  manifest.json          # catalog version + per-file SHA-256 (all files below)
   models.json            # model records: digest, size, license, provenance
   presets.json           # named operating configurations per tier
   profiles.json          # hardware tiers / capability envelopes
+  abilities.json         # capability registry data (incl. deferred gui/browser)
 src/teli/
   cli.py                 # typer commands (FR-024 surface)
   config.py              # paths, policy file load/validate
   probe.py               # host probing → HostProfile (FR-001)
   catalog.py             # catalog load, checksum verify, selection
   bootstrap.py           # bootstrap state machine + fallback (FR-002/003)
-  serving.py             # backend adapter interface + adapters (Ollama, llama.cpp, ...)
+  serving.py             # backend adapter interface + registry (no primary, R-03)
+  serving_ollama.py      # Ollama adapter
+  serving_llamacpp.py    # llama.cpp adapter (stub/fixture-tested until provisioned)
+  serving_api.py         # remote-API adapter (opt-in only)
+  serving_stub.py        # deterministic stub backend for tests (R-12)
   model_lock.py          # one-resident-model lock (FR-009)
-  control.py             # goal → work units → plan/act/verify loop
+  control.py             # goal → work units → plan/act/verify loop, queue, resume
+  context.py             # context assembly, no embeddings (R-06)
+  gaps.py                # gap detection + GapRecord persistence (data only)
+  artifacts.py           # content-addressed artifact store
   approval.py            # deterministic action classifier + modes (FR-023)
   budgets.py             # download/disk/time/step limits (FR-021)
   tools/
@@ -184,23 +215,45 @@ committed.
 1. **Probe** (deterministic, read-only): GPU via `nvidia-smi` CSV query
    (name, VRAM total/used, compute cap, driver), RAM/swap from
    `/proc/meminfo`, CPU ISA from `lscpu` flags, disk free + rotational flag,
-   OS/session, runtimes present (`ollama`, `docker`, `python3`), network
+   OS/session, runtimes present (`ollama`, `llama-server`, `docker`,
+   `python3`), network
    reachability with short timeout. Missing facts are recorded as unknown,
    never assumed OK. Output: `state/host-profile.json` (data-model.md).
 2. **Select** (deterministic in v1 — departure from old-project, see
    research.md R-02): match host profile to a tier in `profiles.json`, walk
    that tier's preset fallback chain in `presets.json`, validate each
    candidate (license policy → model+KV ≤ usable VRAM − headroom → disk →
-   runtime present → digest known). First valid preset wins; every rejection
-   is audit-logged with its reason.
+   runtime present → digest known). Backend selection per preset is the
+   R-03 algorithm: walk the preset's ordered `eligible_backends[]`,
+   eliminate by policy (`allow_api`/`allow_offload`) → availability →
+   memory fit → required features, first survivor wins. First valid
+   preset+backend wins; every rejected preset and backend candidate is
+   recorded with its reason in `selection_trail[]` and audit. An explicit
+   operator `--preset` that fails validation is a hard error (exit 2, no
+   fallback — contracts/cli.md); the chain is for automatic selection.
+   Reference-tier presets declare `[ollama]` only until llama.cpp is
+   provisioned on the host (R-03); hybrid-offload presets declare
+   `[llama.cpp]` and require it present.
 3. **Acquire**: if the model is already in the selected backend's local store with the
    catalog digest, use it (zero-download path). Otherwise download with a
    budget cap, verify SHA-256/digest before first use (FR-020); unverified
-   artifacts are never loaded.
-4. **Smoke test**: load model, one structured prompt, one tool-call-shaped
-   response, measure load time / peak VRAM / tok/s, unload. Failure → next
-   preset. All presets exhausted → **safe-limited mode**: CLI works, status/
-   audit/doctor work, goal execution refuses with a clear report (FR-003).
+   artifacts are never loaded. For llama.cpp presets this means the GGUF
+   file: cache hit by digest, else budgeted download + SHA-256 verify,
+   same rule as every backend.
+4. **Shadow evaluation** (Principle III admission gate — a model is not
+   admitted on published scores or a bare smoke test): load the model and
+   run the fixed v1 probe set — (a) structured-output probe: respond to a
+   schema-constrained prompt with valid JSON matching the schema;
+   (b) tool-call probe: emit a well-formed typed action envelope for a
+   canned task; (c) coding probe: fix a small seeded bug in a temp
+   workspace, checked deterministically (seeded test passes). Measure
+   load time / peak VRAM / tok/s; unload. All three probes must pass;
+   results (pass/fail per probe, metrics, output artifact hashes) are
+   audit-logged. Failure → next preset in the chain. All presets
+   exhausted → **safe-limited mode**: CLI works, status/audit/doctor
+   work, goal execution refuses with a clear report (FR-003). The golden
+   suite (US2) is the deeper evaluation; this probe set is the admission
+   minimum before the model ever serves a goal.
 5. **Ready**: write operating configuration + recovery point `S0`, audit the
    whole selection trail.
 
@@ -214,7 +267,8 @@ committed.
   result + evidence artifact recorded → next unit.
 - Routing (FR-008) in v1 is deliberately thin: one control model from the
   operating configuration, with preset-level fallback (smaller model) if the
-  primary fails readiness or repeatedly fails verification. The capability
+  control model fails readiness or fails verification `routing_fallback_threshold`
+  (default 2) times consecutively (data-model.md Policy). The capability
   registry exists as data so later releases add pools without redesign.
 - Verification is deterministic first: exit codes, operator-supplied
   acceptance command, test suites discovered in the target repo, file-state
@@ -224,31 +278,43 @@ committed.
 
 ### Approval gate & autonomy modes (FR-023, FR-021)
 
-Deterministic classifier (`approval.py`) labels every proposed action:
-`routine` (read files, run tests, edit inside goal workspace), `destructive`
-(delete/overwrite outside workspace, `rm -rf`, force-push, kill processes),
-`irreversible` (send, publish, spend, credential use), `outward`
-(network writes, messages, package installs from network). Classification is
-rule-based on the typed action envelope, not model opinion — the model cannot
-talk its way past the gate. Modes: `ask-always`, `ask-destructive` (default),
-`never-ask`. In ask modes the CLI prompts with the exact action and its
-classification; non-interactive runs queue the action and pause the goal
-rather than guessing. Mode changes are operator commands or audited AI policy
-revisions (Principle I). Budgets (steps, wall-clock, download bytes, disk)
-are enforced by the same layer; overrides require justification text written
-to audit.
+Deterministic classifier (`approval.py`) labels every proposed action
+`routine` / `destructive` / `irreversible` / `outward` per the normative
+rules-v1 in contracts/task-result.md: shell payloads are tokenised and
+split into compound segments (each classified, worst wins), paths are
+resolved (symlinks/`..`) against the goal workspace, unknown executables
+default to ask, and test/build runners are routine only inside the
+workspace with no network flags (they execute workspace code — routine
+because the goal implies running the operator's project, not because
+they are inert). Classification is rule-based on the typed action
+envelope, not model opinion — the model cannot talk its way past the
+gate. Modes: `ask-always`, `ask-destructive` (default), `never-ask`. In
+ask modes the CLI prompts with the exact action and its classification;
+non-interactive runs queue the action and pause the goal (exit 4) rather
+than guessing, and `teli resume` later re-presents the queued approval
+for grant/deny (contracts/cli.md). Mode changes are operator commands or
+audited AI policy revisions (Principle I). Budgets (steps, wall-clock,
+download bytes, disk; defaults in data-model.md Policy) are enforced by
+the same layer; overrides require justification text written to audit.
+Policy (`state/policy.json`) is canonical for mode/allow-flags/budgets;
+the operating configuration holds only the resolved snapshot.
 
 ### Model serving on 8 GiB (FR-009)
 
 - One resident local model at a time, enforced by a file lock + registry
   (`model_lock.py`); acquire refuses a second distinct model.
-- No backend is primary. Each catalog preset declares its eligible
-  backends (Ollama, llama.cpp, vLLM, MLX, remote API); the validator picks
-  the best fit for the probed host (availability, memory fit, required
-  features such as hybrid offload) and audits the choice with evidence.
-  First adapters implemented: Ollama and llama.cpp; vLLM/MLX/API implement
-  the same adapter contract (`start/chat/stop/metrics`) as presets need
-  them, with no control-loop changes (Principle VI, research.md R-03).
+- No backend is primary. Each catalog preset declares
+  `eligible_backends[]` as an ordered preference list (Ollama, llama.cpp,
+  vLLM, MLX, remote API); the validator eliminates candidates by policy →
+  availability → memory fit → required features and picks the first
+  survivor — deterministic, same inputs, same backend — recording every
+  rejection in `selection_trail[]`/audit (research.md R-03). First
+  adapters implemented: Ollama and llama.cpp (the latter stub/fixture-
+  tested until `llama-server` is provisioned; reference-tier presets
+  declare `[ollama]` only, hybrid-offload presets declare `[llama.cpp]`
+  and require it present); vLLM/MLX/API implement the same adapter
+  contract (`start/chat/stop/metrics`) as presets need them, with no
+  control-loop changes (Principle VI, research.md R-03).
 - Unload-after-goal semantics (e.g. Ollama `keep_alive=0`, llama.cpp server
   stop): unload after goal completion or idle
   timeout; wait for VRAM release before next acquire. Context size is set
@@ -267,7 +333,8 @@ to audit.
 Append-only `audit.jsonl`, one JSON object per line: `ts`, `seq`, `actor`
 (operator/control/recovery/system), `event`, `goal_id`/`work_unit_id`,
 `evidence` (artifact hashes), `outcome`, `prev_hash` (hash chain so tampering
-or truncation is detectable). Material events fsync. `teli audit` renders
+or truncation is detectable). Material events fsync (enumerated in
+data-model.md AuditEvent). `teli audit` renders
 human-readable history; SQLite indexes it for queries but is rebuildable.
 
 ### Recovery core — Plane 0 (User Story 3 basics, FR-011/013/017)
@@ -287,6 +354,25 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
   targets). Separate-OS-user isolation and the lagged ratchet are deferred
   (research.md R-07) — there is no self-modification in v1 to ratchet
   against.
+- **Rollback scope**: Teli's own repo checkout + state directory only,
+  never a goal workspace. A dirty Teli working tree makes rollback refuse
+  (exit 2, dirty paths listed) instead of discarding operator work.
+
+### Cross-process mechanics (stop / status / queue / resume)
+
+`run` executes in the foreground; `status`, `stop`, `audit`, `mode` are
+separate CLI invocations sharing `state/teli.db` (SQLite WAL) + audit.
+The goal queue is persisted in SQLite (`Goal.status = queued`), so queued
+work survives process exit. `teli stop` sets `Goal.stop_requested` in the
+DB and, if `state/run.pid` names a live process, signals it as a latency
+optimisation only; the control loop polls the flag between actions and
+before each model turn and stops cleanly (current action finishes or is
+killed per budget rules). `status` reads DB + heartbeat file, never the
+model. A goal paused on a queued approval persists its queued `Action`
+(`approval = queued`); `teli resume [GOAL_ID]` reconstructs state from
+SQLite + audit after the original process has exited, re-presents the
+queued approval for grant/deny, and continues the loop in the foreground
+(contracts/cli.md).
 
 ### Testing strategy
 
@@ -298,11 +384,14 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
 | Fault injection | corrupt snapshot hash, kill control mid-goal, unavailable model, full disk budget, malformed catalog | recovery changes |
 | Drills | restore-from-recovery-point on cloned state; safe-mode entry/exit | release |
 
-Success criteria mapping: SC-001 bootstrap timing test; SC-002 golden suite
-outcome accounting; SC-003 promotion audit check; SC-004 fault-injection
-drill results; SC-005 audit trace query; SC-006/SC-007 deferred with
-evolution (no promoted improvements in v1 — recorded as not-applicable, not
-silently dropped).
+Success criteria mapping (v1 measurement proxies defined in spec.md):
+SC-001 reference-host bootstrap + ≥20 simulated host profiles;
+SC-002 golden suite ≥20 tasks, ≥90% verified-or-named-failure outcome
+accounting; SC-003 promotion audit check; SC-004 ≥20 injected failures
+(≥10 pre-/≥10 post-promotion) in drills; SC-005 audit trace query;
+SC-006 not-applicable in v1, SC-007 by construction (no promoted
+improvements / no self-modification in v1 — recorded as such, not
+silently dropped). Full statistical forms remain the feature targets.
 
 ## Scope & deferrals (explicit)
 
@@ -337,7 +426,7 @@ specs/001-self-evolving-agent-system/
 
 ```text
 pyproject.toml
-catalog/                 # models.json, presets.json, profiles.json, manifest.json
+catalog/                 # models/presets/profiles/abilities.json + manifest.json
 src/teli/                # package per module layout above
 tests/{unit,integration,golden,fault}/
 old-project/             # prior art, read-only reference
@@ -352,5 +441,7 @@ conventional; the recovery core is a module with no imports from control.
 
 ## Complexity Tracking
 
-No constitution violations to justify. (Scoped Principle IV is a deferral
-with rationale above, not a violation.)
+Two documented, operator-approved deviations from constitution defaults
+(see Constitution Check for evidence/scope/rollback impact): Principle IV
+lagged ratchet and Principle VI per-ability pools, both deferred until
+self-modification / multi-model capacity exists. No other violations.

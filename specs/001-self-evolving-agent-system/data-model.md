@@ -20,7 +20,7 @@ Entities from the spec's Key Entities, concretised for v1. Storage column:
 | `cpu` | object | model, cores, threads, `isa[]` (e.g. avx2, fma), avx512/amx bools |
 | `storage` | object | `free_gb`, type (nvme/ssd/hdd), rotational |
 | `os` | object | family, distribution, kernel, session/display server |
-| `runtimes` | object | name → version or null (ollama, docker, python3, …) |
+| `runtimes` | object | name → version or null (ollama, llama-server, docker, python3, …) |
 | `network` | object | reachable registries, `offline_only` |
 | `tier` | string | matched catalog tier, e.g. `gpu-8gb-avx2-laptop` |
 | `unknowns[]` | list | facts probe could not determine (never assumed OK) |
@@ -43,8 +43,17 @@ context, cpu_ram_mib when hybrid offload, required backend features).
 **Preset** (operating configuration candidate): `id`, `tier`,
 `control_model` (ModelRecord id), `context_tokens`, `fallback_preset_id`,
 `budgets` (see Policy), `requires[]` (runtime names),
-`eligible_backends[]`, `offload` (none | hybrid; hybrid requires
-`allow_offload` + validator RAM-headroom pass, research.md R-04).
+`eligible_backends[]` (**ordered preference list** — validator eliminates
+by policy → availability → memory fit → required features and picks the
+first survivor; research.md R-03), `offload` (none | hybrid; hybrid
+requires `allow_offload` + validator RAM-headroom pass, research.md
+R-04). Reference-tier presets declare `[ollama]` only until llama.cpp
+provisioning exists; hybrid-offload presets declare `[llama.cpp]`
+(R-03 provisioning note).
+
+**Capability catalog file**: `catalog/abilities.json` (see Capability
+below) is a catalog file like any other — listed in `Manifest.files`
+with its SHA-256 and verified at bootstrap (FR-020).
 
 **Profile/Tier**: `id`, match rules (min VRAM, ISA, RAM), `preset_chain[]`
 (ordered fallback), `envelope` (usable VRAM budget, KV headroom).
@@ -53,29 +62,57 @@ context, cpu_ram_mib when hybrid offload, required backend features).
 
 Selected preset + resolved values: `preset_id`, `control_model` (id +
 digest), `backend`, `context_tokens`, `autonomy_mode`, `allow_api` (bool,
-default false), `allow_offload` (bool, default false), `budgets`, `selected_at`, `selection_trail[]` (presets
-rejected + reasons). Written by bootstrap; changes create a recovery point
-first (FR-011).
+default false), `allow_offload` (bool, default false), `budgets`, `selected_at`, `selection_trail[]`
+(ordered records of every rejected preset **and** every rejected backend
+candidate, each with its rejection reason, plus the winning preset/backend
+and the rule that selected it). Written by bootstrap; changes create a
+recovery point first (FR-011).
+
+**Source of truth**: `Policy` (below) is canonical for `autonomy_mode`,
+`allow_api`, `allow_offload`, and `budgets`. The copies here are the
+**resolved snapshot at selection time** (what bootstrap actually ran
+with), kept for audit/reproducibility; they are never read back as live
+policy. Live reads always go to `state/policy.json`; if the two differ,
+Policy wins and the divergence is audit-logged.
 
 ## Policy (JSON: `state/policy.json`, versioned in git when in-repo)
 
 `autonomy_mode` (`ask-always` | `ask-destructive` | `never-ask`, default
-`ask-destructive`), `allow_api`, `allow_offload` (default false),
-`license_policy` (commercial use allowed?),
-`budgets`: `max_steps_per_goal`, `max_wall_seconds_per_goal`,
-`max_download_bytes`, `max_disk_bytes_state`, `max_shell_seconds`.
+`ask-destructive`), `allow_api` (default false), `allow_offload`
+(default false), `license_policy`, `budgets`. **Policy is the canonical
+source** for these fields (see OperatingConfiguration snapshot note).
 Revisable by operator command or audited AI revision with justification
 (Principle I, FR-021/023).
+
+Defaults (v1, written by bootstrap when no policy file exists):
+`license_policy`: `{require_known_license: true,
+require_commercial_use: false}` — a model with unknown/unrecorded license
+is rejected; commercial-use permission is recorded in the catalog but
+not required for the single-operator local default (tighten via policy).
+`budgets`: `max_steps_per_goal: 100`, `max_wall_seconds_per_goal: 3600`,
+`max_download_bytes: 21474836480` (20 GiB per acquire),
+`max_disk_bytes_state: 53687091200` (50 GiB state ceiling),
+`max_shell_seconds: 600` per shell action. Thresholds:
+`gap_failure_threshold: 3` (verified failures of the same capability /
+acceptance check before a GapRecord is created; an unsupported-capability
+request records a gap immediately), `routing_fallback_threshold: 2`
+(consecutive verification failures before preset/capability fallback,
+FR-008).
 
 ## Goal (SQL: `goals`) — FR-004
 
 `id`, `text`, `cwd`, `acceptance` (operator check command / criteria text),
 `status` (`queued|planning|running|paused|blocked|verified|failed|stopped`),
-`created_at`, `finished_at`, `outcome_summary`, `evidence_refs[]`.
+`created_at`, `finished_at`, `outcome_summary`, `evidence_refs[]`,
+`stop_requested` (bool, default false — set by `teli stop` in a separate
+process, polled by the control loop; see plan.md cross-process mechanics).
 
 State transitions: queued → planning → running ⇄ paused/blocked →
 verified | failed | stopped. Terminal states are final; a retry is a new
-goal linked by `retry_of`.
+goal linked by `retry_of`. `paused` (approval queued, or operator pause)
+is exited only via `teli resume`, which reconstructs goal state from
+SQLite + audit after process exit and re-presents any queued approval
+for grant/deny (contracts/cli.md).
 
 ## WorkUnit (SQL: `work_units`) — FR-004/007
 
@@ -95,7 +132,7 @@ classifier, never by model), `approval` (`not_required|approved|denied|
 queued`), `executed_at`, `exit_code`, `output_ref` (artifact hash,
 truncated inline preview).
 
-## Capability (JSON: catalog `abilities` section) — FR-008
+## Capability (JSON: `catalog/abilities.json`, manifest-checksummed) — FR-008
 
 `id` (coding, terminal, verification; gui/browser present as
 `status: deferred`), `description`, `providers[]` (model ids / tool names),
@@ -117,7 +154,14 @@ from audit, goals, work units.
 `work_unit_id`, `detail` (structured), `evidence[]` (artifact hashes),
 `outcome`, `prev_hash`, `hash` (sha256 of canonical record + prev_hash).
 Append-only; hash chain makes truncation/tampering detectable. Material
-events fsync before the action they describe proceeds.
+events fsync before the action they describe proceeds. **Material
+(fsync) events**: `bootstrap.*` selection/readiness, `goal.*` lifecycle
+transitions, `action.classified` when classification ≠ routine,
+`action.approved`/`action.denied`/`action.queued`, `policy.*` revisions,
+`mode.changed`, `recovery.*` (point created/verified, promote, rollback,
+safe-mode), `gap.recorded`, `budget.override`, `goal.stopped`,
+`goal.resumed`. Routine action completions and progress events append
+without fsync.
 
 ## RecoveryPoint (SQL `recovery_points` + FS snapshot dir) — FR-011/017
 
