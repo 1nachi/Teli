@@ -197,7 +197,23 @@ state to per-command JSON outcomes, completed the readiness
 combinations and doctor-form semantics, completed catalog
 cross-validation, made capability `unavailable` computed, and
 pinned the writer-matrix stores (resume-jump counter, generation
-ids, audit index) — still without changing scope.
+ids, audit index) — still without changing scope. Remediation
+cycle 6 (analyze round 8, final under the cycle cap) required
+catalog completeness (exact capability set, non-empty ProbeSet
+with all three kinds, structural-vs-complete validation tiers
+reconciling the T004 skeleton), added corrupt-state paths to
+every per-command JSON row with doctor-on-corrupt-audit writes
+defined exactly, added audited operator retirement of corrupt
+recovery points so `--clear-safe` can succeed, completed
+`schema_version` citations for every carrier entity, and closed
+the remaining edges: no-GPU vs MLX precedence, generation-carried
+catalog manifest with bootstrap as the only catalog-adopting
+operation, holder-record kinds with grace preserved across
+holders, stale-daemon-beside-replacement reporting, gap
+threshold/dedup lifecycle, incarnation-scoped `state_id`
+recovery, `chat()` response/usage/error shape with closed
+system/network enums, residual JSON field definitions, and
+per-event actor/outcome — still without changing scope.
 Terminology note: constitution "repair kernel" = this plan's "recovery
 core"; constitution text is unchanged (amendment is the operator's call).
 
@@ -398,7 +414,11 @@ committed.
    else carried — and a pre-bootstrap `state/policy.json` is adopted
    into the first generation and removed after success), atomically
    swap `state/current`, then take the recovery
-   point snapshot of that generation (id allocated by the monotonic
+   point snapshot of that generation (bootstrap is the only
+   catalog-adopting operation: complete catalog validation is
+   required, and adopting a changed catalog first takes a
+   pre-change `catalog_change` point — data-model.md acceptance
+   ordering; id allocated by the monotonic
    scan outside the restored DB, scoped to this state dir's
    `state_id` tag prefix — `S0` only when no in-scope point trace
    exists, ids never reused, foreign/legacy tags ignored —
@@ -516,14 +536,18 @@ committed.
      candidate, then try the next qualifying candidate from step 1
      (the step-2 recovery point still guards). If reloading the old
      model itself fails, the goal ends `blocked` naming the reload
-     failure (exit 1), a GapRecord is recorded, and config/readiness
-     still name the old preset — the next `run`'s adapter `start()`
+     failure (exit 1), a GapRecord is recorded/updated (`cause:
+     reload_failed`, immediate trigger, deduplicated), and
+     config/readiness still name the old preset — the next `run`'s adapter `start()`
      retries the load from a known configuration.
   5. **Brief exclusive maintenance section #2 — generation swap**: on
      shadow pass, take the maintenance lock exclusively (wait bound
      120 s), build the new generation by copy-forward with the
-     candidate config incl. the `catalog-manifest.json` copy
-     (data-model.md), run the side-effect-free candidate check
+     candidate config incl. the live generation's
+     `catalog-manifest.json` copy carried verbatim (never the
+     repo's current manifest — routing does not adopt a catalog,
+     data-model.md), run the side-effect-free candidate check
+     (incl. candidate preset exists in the repo catalog)
      against it in its temp directory (failure: unload candidate,
      reload old, `routing.fallback_failed`, no swap), swap `current`, update
      `state/readiness.json` (`ready`, new preset), release the lock,
@@ -543,8 +567,12 @@ committed.
   The goal then **continues with its consumed budget preserved**
   (persisted consumed counters stay spent; the work unit that failed is
   retried under the new preset). If no chain preset qualifies, or every
-  qualifying candidate fails acquire/shadow: record a GapRecord for the
-  capability and end the goal `blocked` naming the capability (exit 1),
+  qualifying candidate fails acquire/shadow: record/update the
+  deduplicated GapRecord for the capability (`cause:
+  routing_exhausted` — an immediate gap trigger, data-model.md
+  Policy/GapRecord; the verified failures that tripped routing
+  already counted toward `gap_failure_threshold`) and end the goal
+  `blocked` naming the capability (exit 1),
   with the old model resident and the old config/readiness untouched.
   The capability registry exists as data so later releases add pools
   without redesign.
@@ -949,31 +977,54 @@ this fallback chain is the only one, everywhere). Global options
   consequences are stated — pause/stop flag writers wait 30 s and
   then **fail exit 2 with the flag not set and no SIGTERM sent; the
   operator retries**, so pause/stop during a long exclusive section
-  is **not guaranteed** on the first attempt. **Holder record + release grace (cycle 5)**: an
-  exclusive holder writes `<state-dir>/maintenance-holder.json`
-  `{schema_version, pid, process_start_time, operation, goal_id,
-  acquired_at, released_at}` atomically after acquiring
-  (`released_at: null` while held; `goal_id` is the covered goal —
-  the routing holder's own goal, or the goal active at a policy
-  section's acquisition, else `null`) and, **before releasing the
-  flock**, atomically rewrites it with `released_at` set — the
-  record is **retained**, not removed; shared holders write no
-  record, and the next exclusive holder overwrites it. A
-  verified live holder record (pid + start time match) covering a
-  goal exempts that goal's heartbeat age from the 900 s stale-claim
-  reclaim for the section's duration **and through the release
-  grace**: until the earlier of `released_at + 120 s` and the
-  first successful refresher beat after release
-  (`claim_heartbeat_at > released_at`), the reclaim check —
-  reading the holder record inside its shared hold, so it cannot
-  race the release write — defers reclaim while the owner pid +
-  start time verify alive and keeps polling under the claim wait
-  bound (data-model.md Goal). A dead owner's record confers no
-  grace; a retained record whose grace has expired (or whose
-  owner is dead and which no live section owns) is stale and is
-  cleared only by a write-capable command, never during an active
-  grace window. Doctor's per-form lock protocol (plain shared,
-  `--safe`/`--clear-safe`/`--stop-daemon` exclusive, 120 s bounds)
+  is **not guaranteed** on the first attempt. **Holder record +
+  release grace (cycle 5, fields completed cycle 6)**: **every**
+  exclusive holder — `bootstrap`, `rollback`, `policy`
+  (`policy set`/`mode set`/AI `policy_revise`), `routing` (both
+  brief sections), and `doctor` (`--safe`/`--clear-safe`/
+  `--stop-daemon`/`--retire-point`, and plain doctor's exclusive
+  safe-mode-entry phase) — writes
+  `<state-dir>/maintenance-holder.json`
+  `{schema_version, holder, last_released}` atomically after
+  acquiring, where each of `holder`/`last_released` is `null` or
+  `{holder_kind, operation, pid, process_start_time, goal_id,
+  acquired_at, released_at}`: `holder_kind` is exactly
+  `bootstrap|rollback|policy|routing|doctor`, `operation` is a
+  short string naming the section (e.g. `routing_swap`,
+  `doctor_clear_safe`), `goal_id` is the covered goal or `null`
+  (routing: the holder's own goal; policy: the goal active at
+  acquisition, else `null`; bootstrap/rollback/doctor: `null` —
+  they run with no covered goal), and `released_at` is `null`
+  while held. **Before releasing the flock** the holder moves its
+  record into `last_released` with `released_at` set and sets
+  `holder: null` — retained, not removed. **Grace is never
+  overwritten (cycle 6)**: a new exclusive holder acquiring during
+  a previous holder's grace window writes only the `holder`
+  field and leaves `last_released` untouched, so the earlier
+  section's grace survives a following section; `last_released`
+  is replaced only by a later release. Shared holders write no
+  record. A verified live holder (pid + start time match)
+  covering a goal exempts that goal's heartbeat age from the
+  900 s stale-claim reclaim for the section's duration **and
+  through the release grace** recorded in `last_released`: until
+  the earlier of `released_at + 120 s` and the first successful
+  refresher beat after release (`claim_heartbeat_at >
+  released_at`). **Reclaim polling (shared behaviour, cycle 6)**:
+  every claim path (`run` claim, `resume` claim, orphan pickup)
+  applies the same deferral — the claimant reads the holder
+  record inside its shared hold (so it cannot race a release
+  write), and while grace is active, the record covers the goal,
+  and the owner pid + start time verify alive, it **releases the
+  shared hold and polls every 1 s** (re-acquiring shared and
+  re-reading the record each poll, so exclusive sections are
+  never blocked by the wait) until grace ends, the owner dies,
+  or the claim wait bound (30 minutes) expires; only then does
+  reclaim proceed or the claim time out. A dead owner's record
+  confers no grace; a retained record whose grace has expired
+  (or whose owner is dead and which no live section owns) is
+  stale and is cleared only by a write-capable command, never
+  during an active grace window. Doctor's per-form lock protocol (plain shared,
+  `--safe`/`--clear-safe`/`--stop-daemon`/`--retire-point` exclusive, 120 s bounds)
   is normative in data-model.md DoctorRecord. **Lock ordering**:
   maintenance lock before daemon lock before audit lock, never the
   reverse; a writer that
@@ -1016,9 +1067,11 @@ this fallback chain is the only one, everywhere). Global options
   | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
   | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
   | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless. **Shared timeout** on the index row: the artifact file stays (orphan, hash still citable as evidence), the step ends `blocked` naming the timeout, exit 1 | evidence refs in the owning event |
-  | GapRecord insert | maintenance shared, conditional owner when in-goal | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded` is still appended (audit is the source), the insert is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq); doctor reports a missing index row as advisory until then | `gap.recorded` |
+  | GapRecord insert/update | maintenance shared, conditional owner when in-goal | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count, never double-counted); doctor reports a missing index row as advisory until then | `gap.recorded` / `gap.updated` |
   | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
-  | Maintenance holder record | written by the exclusive holder itself; `released_at` rewritten before flock release, record retained for the grace window | n/a | n/a | stale/expired-grace record confers no exemption; cleared by next write-capable command, never during active grace | none |
+  | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace) | n/a | n/a | stale/expired-grace record confers no exemption; cleared by next write-capable command, never during active grace | none |
+  | Doctor `--retire-point` (point retirement + `doctor-last.json`) | maintenance exclusive; audit flock for `recovery.point_retired`/`doctor.checked` | 120 s | yes | ineligible point/missing justification exit 2, corrupt audit exit 1 `integrity_failure`, nothing written in either case | `recovery.point_retired`, `doctor.checked` |
+  | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
   | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
   | Generation id allocation (`gen-<ULID>`) | maintenance exclusive (candidate build) | section bound | n/a | collision regenerates the id; never reuses/overwrites a generation dir | `recovery.promoted.detail.generation_id` |
   | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | stale/corrupt index is advisory only; next write-capable command rebuilds it from `audit.jsonl` under the audit flock; read-only commands scan JSONL directly when the index is behind | none |
@@ -1039,17 +1092,25 @@ this fallback chain is the only one, everywhere). Global options
   - **Resume-jump counter**: `state/resume-jumps.json`
     `{schema_version, oldest_queued_goal_id, count, updated_at}`,
     outside any generation (queue fairness is not generation
-    state). Written atomically inside the claim transaction under
-    the shared hold: an explicit-resume claim that jumps the
-    oldest queued goal increments `count` for that goal id; any
-    other oldest-queued id resets it to that id with count 0/1 as
-    applicable; claiming the oldest queued goal itself resets
-    count to 0. **Rollback** does not roll this file back: if the
-    recorded goal is no longer the oldest queued goal in the
-    restored DB, the next claim check resets it (stale id ⇒ count
-    0). A corrupt file is treated as count 0, reported by doctor
-    as an advisory, and rewritten on the next claim — it never
-    blocks a claim.
+    state). `oldest_queued_goal_id` is a goal id or **`null`**
+    (exactly when `count` is 0 — no jumps are being counted
+    against anyone); `count` is an int ≥ 0; `updated_at` is the
+    last write's timestamp. Written atomically inside the claim
+    transaction under the shared hold, with exactly these
+    transitions: an explicit-resume claim that jumps the current
+    oldest queued goal `G` sets `{G, count+1}` when the recorded
+    id is already `G`, else `{G, 1}`; claiming the oldest queued
+    goal itself (FIFO, orphan pickup, or the starvation-bound
+    claim) resets to `{null, 0}`; a claim that jumps nobody and
+    does not take the oldest queued goal leaves the record
+    unchanged; if the recorded goal is no longer queued (stopped,
+    claimed, or absent after rollback) the next claim check
+    resets to `{null, 0}` before evaluating jumps — a stale id
+    never counts against a different goal. **Rollback** does not
+    roll this file back (the stale-id reset covers it). A corrupt
+    file is treated as `{null, 0}`, reported by doctor as an
+    advisory (`resume_jump_counter`), and rewritten on the next
+    claim — it never blocks a claim.
   - **Generation ids**: `gen-<ULID>` allocated at candidate-build
     time under the exclusive hold, regenerated on any collision
     with an existing `generations/<gen-id>` or `.tmp-` dir, never

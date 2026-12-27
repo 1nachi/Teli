@@ -194,6 +194,18 @@ uv run teli audit --state-dir "$S" --limit 20       # recovery.rollback present;
 # 4. The next point allocated is S2, never a reused S1:
 uv run teli policy set budgets.max_steps_per_goal 90 --state-dir "$S"
 uv run teli rollback --list --state-dir "$S"        # expect S2 verified alongside S0/S1
+# 5. S1 is still corrupt, so doctor still fails on it — until the
+#    operator acknowledges and retires it (audited, snapshot kept):
+uv run teli doctor --state-dir "$S"; echo "exit=$?" # expect 1, S1 corrupt, safe mode entered
+uv run teli doctor --clear-safe --state-dir "$S"; echo "exit=$?"
+                                                    # expect 1, safe mode remains (S1 corrupt)
+uv run teli doctor --retire-point S1 --justification "snapshot corrupted in drill; S0/S2 verified" --state-dir "$S"
+                                                    # expect exit 0, recovery.point_retired audited
+uv run teli doctor --clear-safe --state-dir "$S"; echo "exit=$?"
+                                                    # expect 0, safe mode cleared
+uv run teli rollback --list --state-dir "$S"        # S1 state retired; S0/S2 verified
+uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"
+                                                    # expect 2, retired point refused
 ```
 
 Expected: doctor re-hashes every recorded-verified point, names
@@ -209,7 +221,11 @@ tag via `git show` before checkout, snapshot re-hashed and reconciled
 against the audit-recorded manifest hash before promotion,
 detached-HEAD tag checkout, DB reconciled, readiness rewritten
 `ready`); status returns to ready; incident + rollback are in the
-audit log, which is never rolled back. Rollback with a
+audit log, which is never rolled back. A corrupt point blocks `doctor --clear-safe` until the operator
+retires it with `doctor --retire-point S<n> --justification …`
+(audited acknowledgement; snapshot and tag retained, doctor then
+reports it as an advisory, rollback to it stays refused).
+Rollback with a
 queued/paused/blocked goal present refuses (exit 2, listing it) unless
 `--force`. With no recovery points at all (e.g. safe-limited),
 `rollback --list` exits 0 with an empty list and a rollback attempt

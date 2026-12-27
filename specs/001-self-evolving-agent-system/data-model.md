@@ -5,17 +5,33 @@
 Entities from the spec's Key Entities, concretised for v1. Storage column:
 **JSON** = file, **JSONL** = append-only audit, **SQL** = SQLite table,
 **FS** = content-addressed artifact store. **Every record carries
-`schema_version: 1`** (cycle 3, normative): every JSON file's top-level
-object (host profile, config, policy, readiness, daemon map, safe-mode,
-doctor record, snapshot manifest, and every catalog file — catalog files
-are wrapper objects, e.g. `models.json` is
+`schema_version: 1`** (cycle 3, normative; carrier list completed
+cycle 6): every JSON file's top-level object — host profile
+(`HostProfile.schema_version`), config
+(`OperatingConfiguration.schema_version`), policy
+(`Policy.schema_version`), readiness (`Readiness.schema_version`),
+daemon map (`DaemonRecord.schema_version` — the wrapper's field;
+individual map entries carry no version of their own), safe-mode
+(`SafeMode.schema_version`), doctor record
+(`DoctorRecord.schema_version`), snapshot manifest, state-identity
+record, maintenance-holder record, resume-jump counter, pidfile,
+model-lock registry (`ModelLock.schema_version`), and every catalog
+file — catalog files are wrapper objects, e.g. `models.json` is
 `{schema_version, models[]}`, likewise `presets[]`/`profiles[]`/
 `abilities[]`/`backends[]`, `probes.json` is
-`{schema_version, probe_set_version, probes[]}`, `manifest.json` is
-`{schema_version, catalog_version, files{}, generated_at}`), every
-audit event, every task/action/result envelope, and every SQL row
-(`goals`, `work_units`, `actions`, `artifacts`, `recovery_points`,
-`gap_records` each have a `schema_version` column, default 1). A record
+`{schema_version, probe_set_version, probes[]}` (`ProbeSet.schema_version`),
+`manifest.json` is `{schema_version, catalog_version, files{},
+generated_at}` (`Manifest.schema_version`); records *inside* a
+catalog wrapper (`ModelRecord`, `Preset`, `Profile`, `Capability`,
+`BackendRecord`) carry no `schema_version` of their own — the
+wrapper's version versions them — every audit event
+(`AuditEvent.schema_version`), every task/action/result envelope,
+and every SQL row (`goals` `Goal.schema_version`, `work_units`
+`WorkUnit.schema_version`, `actions` `Action.schema_version`,
+`artifacts` `Artifact.schema_version`, `recovery_points`
+`RecoveryPoint.schema_version`, `gap_records`
+`GapRecord.schema_version` — each a `schema_version` column,
+default 1). tasks.md cites every one of these carriers. A record
 with a missing or newer-than-supported `schema_version` is refused,
 never guessed at. Timestamps are UTC ISO-8601. IDs are ULID-style strings
 (sortable, generated locally, no coordination needed).
@@ -276,7 +292,11 @@ from a partially valid catalog:
   an existing preset whose `Preset.tier` equals this profile's
   `id`, and every API preset in the chain comes after every
   non-API preset (local-first is validated, not hoped for).
-- `Capability`: `status` ∈ `active|deferred` (stored values only —
+- `Capability`: the id set is **exactly** `{coding, terminal,
+  verification, gui, browser}` (cycle 6) — a missing capability, an
+  extra capability, or a renamed one fails complete validation;
+  `status` is fixed per id (`coding`/`terminal`/`verification`
+  `active`, `gui`/`browser` `deferred`; stored values only —
   `unavailable` is computed, Capability below); `providers[]`
   entries are model ids only (never tool names), each existing and
   listing the capability in `ModelRecord.capabilities[]`, and the
@@ -288,14 +308,40 @@ from a partially valid catalog:
   `provides_features[]` ⊆ the closed vocabulary;
   `supported_version_range` is `null` exactly for `api`/`stub` and
   parses in its backend's grammar otherwise.
-- `ProbeSet`: probe ids unique; `kind`/`check.kind` pair as stated
+- `ProbeSet`: **non-empty, with at least one probe of each of the
+  three kinds** (`structured-output`, `tool-call`, `coding` —
+  cycle 6; an empty probe set would admit every model, so it is
+  malformed, not a permissive catalog); probe ids unique;
+  `kind`/`check.kind` pair as stated
   (structured-output↔`json_schema`, tool-call↔`tool_envelope`,
   coding↔`pytest_fixture`); `timeout_seconds` in 1..3600;
   `fixture_files` paths relative with no `..` and no external
   fixture reference anywhere.
+- **Non-emptiness (cycle 6)**: a complete catalog has at least one
+  `ModelRecord`, one `Preset`, and one `Profile` (whose chain then
+  names a preset, above); empty `models[]`/`presets[]`/`profiles[]`
+  fails complete validation like any other item here.
 Catalog validation does **not** require any preset to be
 satisfiable on this host — that is selection's job (safe-limited is
 a valid outcome, a malformed catalog is not).
+**Validation tiers (cycle 6, normative)** — two tiers, never
+conflated: **structural** validation is manifest hashes + wrapper
+shape + `schema_version` + per-record field types only; **complete**
+validation is structural plus this entire cross-validation list
+(exact capability set, non-empty ProbeSet with all three kinds,
+non-empty models/presets/profiles, inverse provider checks, …).
+Every runtime catalog load — bootstrap selection, doctor's catalog
+check, the policy/routing candidate check — requires **complete**
+validation; there is no runtime path that selects from, or
+promotes against, a merely structural catalog. The structural tier
+exists for exactly one purpose: the T004 scaffolding step, whose
+empty-but-structurally-valid files let the repo build before T026
+authors real content. A T004 skeleton catalog **fails complete
+validation by design** (empty arrays, no capabilities, no probes)
+and bootstrap against it is `integrity_failure`, never
+safe-limited; T026 replaces it with a complete catalog and
+regenerates the manifest. The loader's structural mode is
+test/scaffolding-only and is never reachable from a CLI command.
 
 **Validator fit formulas (exact, normative)** — all byte counts converted
 to MiB by `/ 1048576`; no term is counted twice:
@@ -312,16 +358,29 @@ to MiB by `/ 1048576`; no term is counted twice:
   ModelRecord.size_bytes : 0) + 1073741824` (1 GiB reserve). The state
   ceiling (`budgets.max_state_bytes`) is enforced separately at runtime
   (Policy), not double-counted here.
-- **No-GPU terms (cycle 5)**: with no GPU probed,
-  `HostProfile.selected_gpu_index` and
+- **No-GPU vs MLX precedence (cycle 6, normative)**: the
+  backend-specific memory term is chosen first, by backend, before
+  any no-GPU rule: an `mlx` candidate on `darwin`/`arm64` always
+  uses the unified-memory term below and is **never** eliminated by
+  the no-GPU rule — on that platform `gpu[]` is empty,
+  `memory.unified` is true, and `selected_gpu_index` is `null`
+  (there is no discrete VRAM to select), yet MLX remains selectable;
+  a tier intended to serve it declares `match_rules.min_vram_mib: 0`
+  and `match_rules.os_family: darwin`. An `api`/`stub` candidate
+  uses its zero terms. Only the remaining local GPU backends
+  (`ollama`/`llama.cpp`/`vllm`) fall through to the no-GPU rule:
+  with no GPU probed, `HostProfile.selected_gpu_index` and
   `OperatingConfiguration.gpu_index` are `null`,
   `desktop_reserve_mib`/`usable_vram_mib` are defined as 0, and the
   VRAM fit term passes exactly when `gpu_resident_bytes = 0` and
   `kv_mib = 0` — i.e. only `api`/`stub` candidates (and a tier with
   `match_rules.min_vram_mib = 0`) can be selected on a GPU-less
-  host; every local GPU candidate is eliminated with reason
-  `memory_fit_no_gpu`, never by a divide-by-zero or an assumed
-  envelope. RAM fit still applies as written.
+  host; every local GPU-backend candidate is eliminated with
+  reason `memory_fit_no_gpu`, never by a divide-by-zero or an
+  assumed envelope (an `mlx` candidate is not a GPU-backend
+  candidate for this rule — precedence above). RAM fit still
+  applies as written, except that the MLX unified term replaces
+  both the VRAM and RAM terms for an `mlx` candidate (below).
 - **API terms (cycle 5)**: for an `api` candidate every fit term is
   the zero the API field values make it (VRAM, RAM, disk); the
   non-zero validator terms are `context_tokens ≤ context_max`,
@@ -493,11 +552,29 @@ seconds, recomputed at work-unit start; deny/replan cycles and retries
 consume goal steps. Exhausting goal budget ends the goal `failed` naming
 the budget, never silently extends it (override = audited policy revision
 or explicit operator grant). Thresholds:
-`gap_failure_threshold: 3` (verified failures of the same capability /
-acceptance check before a GapRecord is created; an unsupported-capability
-request records a gap immediately), `routing_fallback_threshold: 2`
+`gap_failure_threshold: 3` and `routing_fallback_threshold: 2`
 (consecutive verification failures before preset/capability fallback,
-FR-008). **Budget-override grant path (cycle 4, normative)**:
+FR-008). **Gap threshold vs routing (cycle 6, normative)**: every
+verified capability failure increments both counters
+(`capability_failure_counts` consecutive, `capability_gap_counts`
+cumulative — Goal) *before* any routing decision, so failures that
+trigger routing count toward the gap threshold exactly like any
+other: with the defaults, failures 1–2 trip routing at 2, and a
+third cumulative verified failure of the same capability — whether
+it occurs under the fallback preset, after a routing success, or
+with no routing available — records/updates the GapRecord at 3.
+Routing success does not decrement or reset the cumulative count
+(only the consecutive count resets, on verified success), and
+recording a gap does not suppress routing. Two **immediate**
+triggers are the stated exceptions to waiting for the threshold,
+because the capability is unavailable in practice rather than
+merely failing: an unsupported/deferred/computed-unavailable
+capability request, and routing exhaustion (no qualifying
+candidate, every candidate failed, or reload-old failure — plan.md
+routing steps 4–5). An immediate trigger records/updates the same
+deduplicated GapRecord (GapRecord lifecycle/dedup below); it does
+not fabricate failure counts — `capability_gap_counts` records
+only verified failures actually observed. **Budget-override grant path (cycle 4, normative)**:
 `budget.override` is emitted exactly when a `budgets.*` value is
 **raised** above its current policy value, by either grant path —
 (a) operator: `teli policy set budgets.<key> <value> --justification
@@ -655,8 +732,13 @@ recorded the goal as active at acquisition), the goal is not
 reclaimed however old the heartbeat is while that holder verifies;
 a dead holder's record is stale, confers no exemption, and is cleared
 by the next write-capable command. **Holder-release grace (cycle
-5)**: the holder record is **retained after release** with
-`released_at` set (plan.md lock protocol), and the exemption
+5; record shape cycle 6)**: the holder record
+(`{schema_version, holder, last_released}`, each entry carrying
+`holder_kind`/`operation`/`pid`/`process_start_time`/`goal_id`
+(nullable)/`acquired_at`/`released_at` for **every** exclusive
+holder kind — plan.md lock protocol) is **retained after
+release** in `last_released` with `released_at` set, a following
+holder never overwrites an active grace, and the exemption
 extends past the release instant — heartbeat age is exempt until
 the earlier of `released_at + 120 s` and the first successful
 refresher beat after release (`claim_heartbeat_at >
@@ -667,8 +749,9 @@ the holder record **inside its shared maintenance hold** (so it
 cannot race the holder's release write, which happens before the
 exclusive flock is dropped) and **defers** reclaim while grace is
 active, the record covers this goal, and the owner pid +
-start time verify alive: the claimant keeps polling under the
-claim wait bound instead of transitioning the goal; a dead owner
+start time verify alive: the claimant releases the shared hold
+and polls every 1 s under the claim wait bound (shared reclaim
+polling, plan.md) instead of transitioning the goal; a dead owner
 gets no grace and is reclaimed normally — transitions to
 `blocked` with `blocked_reason = interrupted` and `claim_generation`
 incremented (fencing the old owner), audited
@@ -858,7 +941,8 @@ mode change is `policy.revised` with `detail.key = autonomy_mode`),
 `audit.tail_truncated`, `backend.daemon_started` /
 `backend.daemon_stopped`, `routing.fallback`,
 `routing.shadow_evaluation`, `routing.fallback_failed`,
-`policy.adopted`, `routing.charge_recorded`. Routine action
+`policy.adopted`, `routing.charge_recorded`, `gap.updated`,
+`recovery.point_retired`. Routine action
 completions and progress events append without fsync.
 
 **Closed event-name enumeration** — `event` is exactly one of these;
@@ -893,14 +977,21 @@ recovery point fails is refused under this event too, cycle 4),
 `budget.override` {key, old, new, justification, granted_by}
 (grant paths: Policy budget-override grant path), `budget.exhausted` {key, consumed, limit},
 `routing.fallback` {from_preset_id, to_preset_id, capability,
-failure_count, recovery_point_id, acceptance},
+failure_count, recovery_point_id, acceptance} (`acceptance` is
+`{kind: routing_candidate_validation, passed: true, detail}`,
+recorded at the swap — the same acceptance object the pre-switch
+point's `recovery.point_created` recorded before the switch, so
+the fallback event and its guarding point agree; cycle 6),
 `routing.shadow_evaluation` {from_preset_id, to_preset_id, capability,
 probe_set_version, probes[{id, passed, retries, failure_kind}], passed},
 `routing.fallback_failed` {from_preset_id, to_preset_id, capability,
 reason}, `routing.charge_recorded` {charge_kind, amount,
 candidate_preset_id} (incremental routing charge, Goal above),
 `policy.adopted` {from} (pre-bootstrap policy adopted into the
-first generation), `gap.recorded` {capability, needed},
+first generation), `gap.recorded` {gap_id, capability, cause,
+dedup_key, needed}, `gap.updated` {gap_id, capability, cause,
+dedup_key, occurrence_count} (repeat trigger merged into the
+existing non-terminal record — GapRecord dedup),
 `recovery.point_created` {point_id, state_id, reason, git_tag,
 git_commit, manifest_hash, acceptance}, `recovery.point_verified` {point_id,
 manifest_hash, git_commit} (the manifest hash and commit in audit are
@@ -914,7 +1005,10 @@ compensated, safe_mode_entered},
 `recovery.promoted` {point_id, generation_id, flow},
 `recovery.rollback` {to_point_id, reconciled_goal_ids[]},
 `recovery.safe_mode_entered` {reason, entered_by},
-`recovery.safe_mode_cleared` {cleared_by}, `audit.tail_truncated`
+`recovery.safe_mode_cleared` {cleared_by},
+`recovery.point_retired` {point_id, previous_state, justification}
+(operator acknowledgement retiring a corrupt point — RecoveryPoint
+retirement below), `audit.tail_truncated`
 {truncated_bytes, lost_seq_range}, `doctor.checked` {problems[],
 advisories[]}. The `acceptance` value above is
 `{kind, passed, detail}` — the acceptance-check result for the change
@@ -929,6 +1023,42 @@ post-selection point for bootstrap, the target point for rollback).
 Every event also carries the envelope fields above (`seq`, `ts`, `actor`,
 `goal_id`/`work_unit_id` or null, `evidence[]`, `outcome`, `prev_hash`,
 `hash`).
+**Per-event actor/outcome (cycle 6, normative)** — the assignment
+rule above applied to every event in the closed enumeration; an
+event not in this table does not exist, and a row with two actors
+is decided by the stated condition, never by the appending process:
+
+| Event | `actor` | `outcome` |
+|---|---|---|
+| `bootstrap.started`, `bootstrap.preset_rejected`, `bootstrap.backend_rejected`, `bootstrap.selected`, `bootstrap.shadow_evaluation` | `system` | `recorded` (rejections/selection are facts; the verdict rides in `bootstrap.ready`/`safe_limited`/`failed`) |
+| `bootstrap.ready`, `bootstrap.safe_limited` | `system` | `success` |
+| `bootstrap.failed` | `system` | `failure` |
+| `backend.daemon_started`, `backend.daemon_stopped` | `system` (adapter performs it, incl. operator-requested `--stop-daemon`) | `success` |
+| `goal.submitted` | `operator` | `recorded` |
+| `goal.claimed`, `goal.planned`, `goal.paused`, `goal.verified` | `control` | `success` |
+| `goal.pause_requested`, `goal.stop_requested`, `goal.resumed` | `operator` | `success` |
+| `goal.stopped` | `control` (the loop records the flag taking effect; the request was `goal.stop_requested`) | `success` |
+| `goal.failed`, `goal.blocked`, `goal.interrupted`, `goal.claim_lost` | `control` | `failure` |
+| `action.classified`, `action.queued` | `control` | `recorded` |
+| `action.approved`, `action.denied` | `operator` when granted/denied by the operator, `control` when auto-approved/auto-denied by mode+classification (`detail.granted_by`/`denied_by` states which) | `success` |
+| `action.executed` | `control` | `success` if `exit_code` is 0, else `failure` |
+| `policy.revised` | `operator` for `policy set`/`mode set` (incl. pre-bootstrap), `control` for an executed AI `policy_revise` (`detail.actor_kind` agrees) | `success` |
+| `policy.revision_refused` | as `policy.revised`, by `detail.actor_kind` | `refused` |
+| `budget.override` | `operator` on the operator grant path, `control` on an approved AI revision (`detail.granted_by` agrees) | `success` |
+| `budget.exhausted` | `control` | `failure` |
+| `routing.fallback` | `control` | `success` |
+| `routing.shadow_evaluation` | `control` | `recorded` (pass/fail rides in `detail.passed`) |
+| `routing.fallback_failed` | `control` | `failure` |
+| `routing.charge_recorded` | `control` | `recorded` |
+| `policy.adopted` | `system` (bootstrap performs the adoption) | `success` |
+| `gap.recorded`, `gap.updated` | `control` | `recorded` |
+| `recovery.point_created`, `recovery.point_verified`, `recovery.promoted`, `recovery.rollback` | `recovery` | `success` |
+| `recovery.point_failed`, `recovery.rollback_failed` | `recovery` | `failure` |
+| `recovery.point_retired` | `operator` (acknowledgement is the operator's act; doctor performs the write) | `success` |
+| `recovery.safe_mode_entered` | `operator` for `doctor --safe`, `recovery` otherwise (`detail.entered_by` agrees) | `success` |
+| `recovery.safe_mode_cleared` | `operator` for `doctor --clear-safe`, `recovery` when cleared by rollback/bootstrap | `success` |
+| `audit.tail_truncated` | `recovery` | `recorded` |
+| `doctor.checked` | `recovery` | `recorded` (verdict in `detail`) |
 
 ## RecoveryPoint (SQL `recovery_points` + FS snapshot dir) — FR-011/017
 
@@ -942,25 +1072,59 @@ Every event also carries the envelope fields above (`seq`, `ts`, `actor`,
 `null` until the manifest is written), `verified` (bool, live-DB row
 only — identity/reconciliation below), `verified_at` (timestamp or
 `null`), `config_ref` (the snapshot config's `preset_id`),
+`retired_at` / `retired_justification` (timestamp/text or `null` —
+set only by operator retirement of a corrupt point, below),
 `schema_version` (this row's record format, 1), and
 `snapshot_schema_version` (schema version of the snapshotted
 config/policy/DB — the field the rollback downgrade check compares;
 cycle 4 splits these two, which were one ambiguous field).
 
-**State-dir identity (cycle 5, normative)**: git tags live in the
-shared repo checkout, state dirs do not — so point identity is
-scoped to the state dir. `state_id` is the first 12 lowercase hex
-characters of the SHA-256 of the canonical (absolute, symlink-
-resolved) state-dir path, computed when the state dir is first
-created and **recorded** in `OperatingConfiguration.state_id` and
-`Readiness.state_id` at first bootstrap; the recorded value is
-authoritative thereafter (moving the state dir does not orphan its
-tags, and a copied state dir is the same identity — its allocator
-still sees the shared tags and never reuses an id). If config and
-readiness record different `state_id`s, that is an integrity
-problem doctor names. Before any config/readiness exists the id is
-derived from the canonical path on demand and recorded by the
-first bootstrap that writes either file.
+**State-dir identity (cycle 5, incarnation rule cycle 6,
+normative)**: git tags live in the shared repo checkout, state
+dirs do not — so point identity is scoped to the state dir, and
+the scope must distinguish *incarnations* of one path: a state
+dir deleted and recreated at the same path is a new state dir,
+while a state dir moved to a new path is the same one. Path alone
+cannot express both, so `state_id` is seeded by path **and** a
+random incarnation: at the first state-creating command
+(`bootstrap`, or pre-bootstrap `policy set`/`mode set`) Teli
+generates a random 128-bit `incarnation_id` (hex) and sets
+`state_id` to the first 12 lowercase hex characters of
+`SHA-256(canonical_state_dir_path + "\0" + incarnation_id)`. The
+pair is recorded immediately, before anything else is written, in
+`state/state-id.json` `{schema_version, state_id, incarnation_id,
+created_at}` (atomic create-if-absent under the maintenance lock;
+a concurrent creator that loses the race adopts the winner's
+record). Thereafter the **recorded** `state_id` is authoritative
+and the path is never re-hashed: moving/renaming the state dir
+retains its identity and tags; deleting and recreating the path
+generates a fresh incarnation, hence a fresh `state_id`, so its
+first point is `S0` again and the previous incarnation's tags are
+foreign (ignored, never adopted); copying a state dir copies its
+identity — the copy is the same state dir for tag purposes and
+the shared-tag allocator still never reuses an id.
+`state_id` is additionally copied into
+`OperatingConfiguration.state_id`, `Readiness.state_id`, every
+snapshot manifest, the DB's `state_meta` table
+(`key='state_id'`), and every `recovery.point_created` detail, so
+identity survives loss of any one record. **Recovery** when
+`state-id.json` is missing but other traces exist: the id is
+recovered from, in order, config+readiness (both, agreeing), any
+snapshot manifest, the DB `state_meta` row, then audit
+`recovery.point_created` details — and `state-id.json` is
+rewritten by the next write-capable command with
+`incarnation_id: null` and `recovered: true` (the original
+incarnation is unknowable and is never guessed). If the sources
+disagree with each other, or traces of points exist (snapshot
+dirs, audit point events) but no source yields an id, that is an
+integrity problem doctor names (`state_id_unrecoverable` /
+`state_id_mismatch`); no new identity is minted over existing
+traces, because that would orphan them silently. A pre-cycle-6
+state dir whose config/readiness record a path-derived id and
+which has no `state-id.json` adopts that recorded id by the
+recovery rule above — migration mints nothing. Read-only commands
+never create `state-id.json`; `status` reports the recorded or
+recovered id, or `null` when no state exists yet.
 **Identity allocation and verified reconciliation (cycle 4,
 state-scoped cycle 5, normative)**.
 Recovery-point ids are allocated by a monotonic allocator that lives
@@ -1050,6 +1214,46 @@ exactly one derived state, reported as `state` by
   **advisory** only (never integrity, never safe mode); rollback
   refuses them exit 2 like corrupt points, but the report names
   the state so the two are never conflated.
+- **`retired`** (cycle 6): a formerly `corrupt` point the operator
+  has explicitly acknowledged and retired (retirement below).
+  Retirement is checked **before** the corrupt test: a retired
+  point's snapshot may still fail re-hash, but its state is
+  `retired`, doctor's snapshot-integrity check **excludes** it
+  (reported as an advisory naming the justification, never
+  integrity, never safe mode), rollback refuses it exit 2
+  `invalid_state` with `details.state: retired`, the default
+  rollback target skips it like any non-`verified` point, and its
+  id remains burned for the allocator. Without retirement a single
+  corrupt point would make doctor fail and `--clear-safe`
+  impossible forever; retirement is the audited acknowledgement
+  that closes that loop without deleting evidence.
+**Point retirement (cycle 6, normative)**: `teli doctor
+--retire-point S<n> --justification "<text>"` (contracts/cli.md)
+is the only path. It holds maintenance **exclusive** (120 s;
+timeout exit 2, nothing written), requires a non-empty
+`--justification` (missing/empty = exit 2 `usage`, nothing
+written), and retires **only a point currently in state
+`corrupt`**: an unknown id, or a point in state `verified`,
+`unverified`, or already `retired`, refuses exit 2
+`invalid_state` with `details.state` naming the state (retiring a
+verified point would destroy a rollback target; an unverified
+point needs no acknowledgement). On success it appends
+`recovery.point_retired` `{point_id, previous_state: corrupt,
+justification}` (actor `operator`) under the audit flock, sets
+the live DB row's `retired_at`/`retired_justification` when a row
+exists and the DB is readable, writes `doctor-last.json` and
+appends `doctor.checked` describing the post-retirement checks,
+and exits with the doctor verdict (0 when no other integrity
+problem remains, 1 otherwise — retirement itself never clears
+safe mode; a following `doctor --clear-safe` can then succeed).
+The snapshot directory and git tag are **retained untouched** —
+retirement is acknowledgement, not deletion, and the corrupt
+bytes remain available as evidence. State derivation reads
+retirement from the audit `recovery.point_retired` event first
+(the DB columns are its index), so retirement survives a corrupt
+or restored DB exactly as recorded-verified does; a corrupt audit
+log therefore blocks retirement (`integrity_failure`, nothing
+written — the acknowledgement could not be recorded).
 After a rollback swap, reconciliation updates the
 restored DB's self-row for the target point to `verified = true` with
 the audit-recorded `manifest_hash` (the snapshot copy is untouched).
@@ -1086,7 +1290,7 @@ recorded-verified point `corrupt` (an unverified point stays
     catalog-manifest.json            # copy of catalog/manifest.json + catalog_version
     manifest.json                    # per-file SHA-256 of the snapshot set
   audit.jsonl  audit.lock  audit-index.db  maintenance.lock
-  maintenance-holder.json  resume-jumps.json  run.pid
+  state-id.json  maintenance-holder.json  resume-jumps.json  run.pid
   artifacts/<hash[:2]>/<hash>        # content-addressed, retained across rollback
   daemon.json  safe-mode.json  doctor-last.json  readiness.json
   policy.json                        # pre-bootstrap only; adopted+removed by first bootstrap
@@ -1114,12 +1318,18 @@ no adopted pre-bootstrap policy); otherwise the carried policy is the
 policy. For rollback/promotion from a point, the new generation is a
 copy of that point's snapshot set instead of copy-forward. In every
 flow the candidate generation is built in a temp directory
-and **always includes a `catalog-manifest.json` copy** (cycle 5):
-for copy-forward flows the copy is taken from the repo's current
-`catalog/manifest.json` at candidate-build time (so the candidate
-check can verify equality with the repo catalog, and the promoted
-generation records the catalog it was promoted under); for
-rollback it is the snapshot's copy, retained as-is. The snapshot
+and **always includes a `catalog-manifest.json` copy** (cycle 5;
+carry rule corrected cycle 6): a copy-forward candidate
+(policy/routing) carries the **live generation's**
+`catalog-manifest.json` **verbatim** — the manifest of the
+catalog that generation was promoted under — never the repo's
+current manifest, because a policy or routing change must not
+silently adopt a changed catalog; the candidate check verifies
+equality with the live generation's copy. Only **bootstrap**
+adopts the repo catalog: its candidate carries the repo's current
+`catalog/manifest.json`, and that adoption is the
+`catalog_change` operation (acceptance ordering below). For
+rollback the copy is the snapshot's, retained as-is. The snapshot
 set's `catalog-manifest.json` is copied from the generation being
 snapshotted, never re-read from the repo at snapshot time (a
 pre-cycle-5 generation lacking the copy is the one exception: the
@@ -1130,7 +1340,11 @@ even if the repo catalog has since changed. Doctor treats a live
 generation manifest differing from the repo manifest as an
 advisory (`catalog_changed_since_promotion` — re-bootstrap to
 adopt), not an integrity failure; the repo catalog files failing
-their own manifest remains integrity. The temp directory is
+complete validation remains integrity. A policy/routing
+candidate therefore promotes under the generation's existing
+catalog even when the repo catalog has moved on — the advisory
+persists until a bootstrap adopts the new catalog, and no
+non-bootstrap flow ever rewrites the generation's manifest copy. The temp directory is
 `generations/.tmp-<gen-id>`; acceptance checks run against it there
 (shadow probes likewise run in their own temp workspace and complete
 before install), it is renamed to `generations/<gen-id>` and fsynced,
@@ -1231,6 +1445,17 @@ which case they are listed before proceeding (contracts/cli.md).
 `policy_candidate_check` | `shadow_evaluation` |
 `routing_candidate_validation` | `catalog_manifest` |
 `schema_compatibility`, and `recovery.promoted` marks the swap).
+Acceptance kinds and their flows (cycle 6, closed):
+`policy_candidate_check` — policy/mode/AI-revision pre-change
+point; `shadow_evaluation` — bootstrap post-selection point;
+`routing_candidate_validation` — routing pre-switch point **and**
+the `routing.fallback` event at the swap (same object);
+`catalog_manifest` — catalog-change pre-change point (bootstrap
+adopting a changed catalog); `schema_compatibility` — recorded
+in `recovery.rollback` detail at rollback (the target point's own
+acceptance passed at its creation; no new point is created by
+rollback). No other kind exists and no flow records another
+flow's kind.
 The ordering rule for every flow: **the acceptance check that
 `point_created` records has already passed before the point is
 created, and every remaining gate passes before the swap** — a
@@ -1272,8 +1497,25 @@ point never records a hoped-for acceptance, and nothing is
   at either unloads the candidate, reloads the old model, audits
   `routing.fallback_failed`, and never swaps; `routing.fallback`
   + `recovery.promoted` (`flow: routing`) follow the swap.
-- **Catalog change** → manifest hash verification of every
-  catalog file (`kind: catalog_manifest`) before the point/swap.
+- **Catalog change** (cycle 6: the producing operation is
+  defined, not implied) → the **only** catalog-adopting operation
+  is bootstrap. When a re-bootstrap's repo catalog manifest
+  differs from the live generation's `catalog-manifest.json`
+  copy, bootstrap is a catalog change as well as a selection: the
+  repo catalog must pass **complete** validation (manifest hashes
+  + cross-validation list) before selection, and before the swap
+  bootstrap creates a pre-change recovery point of the live state
+  with `reason: catalog_change` recording
+  `acceptance {kind: catalog_manifest, passed: true, detail:
+  {from_catalog_version, to_catalog_version}}`; the post-selection
+  point (`reason: bootstrap`, shadow acceptance) then follows the
+  swap as usual. A first bootstrap adopts the catalog with no
+  pre-change point (nothing to guard) and records the adopted
+  `catalog_version` in `bootstrap.selected`. No other command
+  adopts a catalog: policy/routing candidates carry the
+  generation's manifest (generation carry-over above), and
+  editing catalog files in the repo changes nothing live until a
+  bootstrap adopts them.
 - **Code change (rollback checkout)** → schema-version
   compatibility check above (`kind: schema_compatibility`); the
   target point's own recorded acceptance already passed at its
@@ -1308,7 +1550,33 @@ record whose pid is dead/start-time mismatched is stale; that key
 alone is cleared **only by a write-capable command** (closed
 enumeration, AuditEvent) that reads the daemon map, under the daemon
 lock (plan.md writer matrix) — read-only commands (`status` included)
-report it as unreachable/`started_by: null` and never clear it.
+never clear it.
+**Stale record beside a reachable replacement (cycle 6,
+normative)**: reachability is a fact about the endpoint, ownership
+a fact about the record, and the two are reported independently.
+If the recorded pid is dead/start-time-mismatched **but the
+endpoint answers**, the daemon now answering is not the recorded
+process: the daemon object reports `reachable: true`,
+`started_by: external`, `pid: null` (the answering process's pid
+is unknown and is never guessed from the stale record),
+`startable: false`. Read-only commands report exactly that (plus
+a `status` warning / doctor advisory `stale_daemon_record`); the
+next write-capable command that reads the map clears the stale
+key under the daemon lock, after which the daemon is simply
+external. `--stop-daemon` in this state refuses exit 2
+`daemon_external` — the reachable daemon is external and is never
+stopped — and the stale key is cleared during that eligibility
+check even though the refusal writes no `doctor-last.json`/
+`doctor.checked` (clearing a stale key is housekeeping, not a
+doctor verdict). A stale record with an **unreachable** endpoint
+reports `reachable: false`, `started_by: null`, `pid: null`, and
+`--stop-daemon` refuses exit 2 `daemon_not_recorded`, likewise
+clearing the key. A record whose pid+start time verify **and**
+whose endpoint answers is the only `started_by: teli` case; a
+verified record whose endpoint does not answer reports
+`started_by: teli`, `reachable: false`, `pid` as recorded (the
+process lives; the daemon is not answering) and `--stop-daemon`
+may stop that verified pid.
 **Endpoint provenance and normalisation (cycle 4, normative)** — the
 endpoint in the key and in the contracted daemon object comes from
 exactly one source per backend, resolved at bootstrap/routing
@@ -1362,11 +1630,11 @@ start).
 
 `{schema_version, state_id, state, reasons[], at, preset_id}` where
 `state_id` is the state-dir identity (RecoveryPoint identity;
-always recorded — derived from the canonical path when first
+always recorded — copied from `state/state-id.json` when first
 written, including a safe-limited record with no config; a
-pre-cycle-5 record missing the field is read as the derived id,
-reported by doctor as an advisory, and rewritten on the next
-readiness write, never an integrity failure on its own), `state` is
+pre-cycle-5 record missing the field is read as the recorded/
+recovered id, reported by doctor as an advisory, and rewritten on
+the next readiness write, never an integrity failure on its own), `state` is
 exactly `ready` | `safe-limited`, `reasons[]` is a (possibly empty)
 list of strings, `at` is the timestamp of the write, and `preset_id`
 is the ready preset's id or `null` when `safe-limited`. The file lives
@@ -1462,16 +1730,20 @@ verification (corrupt non-tail line or hash mismatch), snapshot
 re-hash of **every recorded-verified recovery point** — a point in
 state `corrupt` (RecoveryPoint point states) is an integrity
 failure even though it is no longer considered verified; doctor
-never scopes this check to currently-verified points only —
+never scopes this check to currently-verified points only, and
+excludes exactly the `retired` points (operator-acknowledged,
+advisory) —
 config/policy
 schema + cross-field validity (incl. the `api_credential_env`
 name rules), readiness record present/valid/preset-and-state
 matching when a config exists, DB `integrity_check`, `current`
 symlink resolves to a complete generation, `state_id` agreement
 between config and readiness. Advisory checks: daemon down-but-startable,
-daemon unreachable/external, model not resident, stale claim awaiting
-reclaim, `unverified` (never recorded-verified) recovery points
-present, live generation `catalog-manifest.json` differing from
+daemon unreachable/external, stale daemon record beside a
+reachable replacement (DaemonRecord), model not resident, stale
+claim awaiting reclaim, `unverified` (never recorded-verified)
+recovery points present, `retired` recovery points present
+(justification named), live generation `catalog-manifest.json` differing from
 the repo manifest, stale/corrupt rebuildable audit index, disk headroom below the
 state ceiling but approaching it, stale pre-bootstrap `policy.json`
 beside a live generation, torn audit tail (doctor truncates it first —
@@ -1565,6 +1837,16 @@ problems were found; if integrity problems exist the daemon is
 still stopped, safe mode is entered under the same exclusive hold
 (`recovery.safe_mode_entered` after `doctor.checked`), and the
 exit is 1 with the doctor object.
+`doctor --retire-point S<n> --justification "<text>"` takes
+**exclusive** (wait 120 s, else exit 2, nothing written) and
+follows RecoveryPoint retirement above: eligibility (point
+currently `corrupt`, justification non-empty, audit appendable)
+is checked inside the hold before any write; on success it
+appends `recovery.point_retired`, updates the DB row index,
+re-runs the checks, writes `doctor-last.json`, appends
+`doctor.checked`, and exits with the post-retirement verdict
+(0/1, doctor object). It never enters or clears safe mode by
+itself.
 **Candidate acceptance check (cycle 4, normative)**:
 `check_candidate_generation(candidate_dir, catalog_dir)` is a pure,
 side-effect-free function in the recovery core — it reads only the
@@ -1575,17 +1857,52 @@ appends audit. Its candidate-scoped check list is exactly: candidate
 `config.json`/`policy.json`/`host-profile.json` schema validity,
 policy cross-field rules, candidate `teli.db` `integrity_check` and
 row `schema_version` support, candidate `catalog-manifest.json`
-equality with the repo catalog manifest for copy-forward
-candidates (a rollback snapshot-copy candidate instead retains
-its snapshot manifest, checked by re-hash — an older catalog is
-not a candidate failure), and (for a snapshot-copy
-candidate) snapshot manifest re-hash. A candidate missing
-`catalog-manifest.json` fails the check. Pre-existing live-state checks
+equality with the **live generation's** copy for copy-forward
+candidates (cycle 6 — the candidate carries that manifest, above;
+equality with the *repo* manifest is required only of a bootstrap
+candidate, which is the catalog-adopting flow), the candidate
+config's `preset_id` **exists in the repo catalog** under complete
+validation (a catalog edit that removed the live preset therefore
+fails a policy/routing candidate check with `integrity_failure`
+and the remedy is re-bootstrap to adopt the new catalog — the
+change is never promoted against a preset that no longer exists;
+a malformed repo catalog fails the same way), and (for a
+snapshot-copy candidate) snapshot manifest re-hash, its retained
+manifest checked by re-hash rather than equality — an older
+catalog is not a candidate failure, and the preset-exists check
+for a rollback candidate runs against the tagged checkout's
+catalog. A candidate missing `catalog-manifest.json` fails the
+check. Pre-existing live-state checks
 (audit chain, readiness record, safe-mode overlay, daemon
 reachability, older recovery points, stale claims) are **not**
 candidate checks and cannot fail a candidate. Plain `doctor` reuses
 the same pure check functions over the live generation and adds the
 live-only checks plus its writes.
+**Doctor on a corrupt audit log (cycle 6, normative)** — a
+corrupt non-tail line / hash mismatch is an integrity problem,
+but the audit log is also doctor's own recording medium, so the
+writes are defined exactly. Plain `doctor`, `--safe`, and
+`--clear-safe` still run their checks and still write/clear
+`safe-mode.json` by the usual rules (**safe-mode entry still
+happens** on the integrity failure — the overlay is a file, and
+failing closed must not depend on the corrupt medium), but they
+write **no `doctor-last.json`** and append **no audit event**
+(no `doctor.checked`, no `recovery.safe_mode_entered`/`_cleared`):
+appending to a corrupt chain would extend the corruption, and a
+`doctor-last.json` claiming a checked state the audit cannot
+corroborate would be a false heartbeat. The doctor object is
+still emitted (exit 1 plain/`--clear-safe` — `--clear-safe`
+cannot succeed while the audit is corrupt, safe mode remains;
+exit 0 `--safe` with `healthy: false`) with `warnings[]` naming
+`audit_corrupt` and the skipped writes. `--stop-daemon` and
+`--retire-point` on a corrupt audit refuse **before acting**
+(exit 1 `integrity_failure`, error object; daemon untouched, point
+not retired) because their acts require their audit events
+(`backend.daemon_stopped`, `recovery.point_retired`) to be
+recordable. A torn tail is not corruption and follows the
+truncate-then-report rules as before. Repair of a corrupt audit
+is manual/operator (restore from backup); no command truncates,
+rewrites, or rolls back the audit log.
 **Doctor in safe-limited (cycle 4)**: with a `safe-limited` readiness
 record and no config, doctor still runs: integrity checks are catalog
 manifest hashes, audit chain (if an audit log exists), readiness
@@ -1622,11 +1939,45 @@ residency from this registry only when the owner verifies alive.
 
 ## GapRecord (SQL `gap_records`) — FR-014/015 (data only in v1)
 
-`id`, `detected_at`, `capability`, `evidence[]` (audit seqs / artifact
-hashes), `needed`, `existed`, `why_failed`, `acceptance_criteria`,
-`status` (`open|deferred|addressed`). v1 records gaps (e.g. unsupported
-capability requested, repeated verification failure); no evolution engine
-acts on them yet (Principle III substrate).
+`schema_version`, `id`, `detected_at` (first occurrence),
+`last_seen_at` (latest occurrence), `capability`, `cause` (closed
+enum: `unsupported` | `unavailable` | `repeated_failure` |
+`routing_exhausted` | `reload_failed`), `dedup_key` (below),
+`occurrence_count` (int ≥ 1), `evidence[]` (audit seqs / artifact
+hashes, appended across occurrences), `needed`, `existed`,
+`why_failed`, `acceptance_criteria`, `status` (closed enum:
+`open|acknowledged|deferred|addressed|closed`), `closed_at`
+(timestamp or `null`), `resolution` (text or `null`).
+**Lifecycle (cycle 6, normative)**: a gap is created `open`. In v1
+no command transitions it further by hand — `acknowledged` and
+`deferred` are the recorded states a later operator/evolution
+surface sets (acknowledged = seen and accepted as real; deferred
+= acknowledged and deliberately postponed), kept as data seams.
+`addressed` is terminal: a later release's promoted change claims
+to fix it (`resolution` names the change). `closed` is terminal:
+the capability is provisioned again — a successful bootstrap or
+routing swap whose selected preset provides the capability closes
+every non-terminal gap for that capability (`closed_at` set,
+`resolution` naming the preset) — or the record is superseded.
+Terminal records never reopen; a recurrence after `addressed`/
+`closed` creates a fresh `open` record. `status` `open_gaps`
+counts exactly the non-terminal records
+(`open`+`acknowledged`+`deferred`).
+**Dedup (cycle 6, normative)**: `dedup_key` is
+`<capability>:<cause>`; at most one non-terminal record exists per
+dedup key (unique partial index over non-terminal rows). A repeat
+trigger with an existing non-terminal key **updates that record**
+— `occurrence_count` incremented, `last_seen_at` refreshed, new
+evidence appended, `needed`/`why_failed` refreshed to the latest
+observation — and audits `gap.updated`; only a trigger with no
+non-terminal match inserts a row and audits `gap.recorded`. The
+audit event is appended before the row write (plan.md writer
+matrix); a deferred insert reconciles insert-if-absent by audit
+seq, and an update reconciles by dedup key + occurrence count, so
+reconciliation never double-counts an occurrence. v1 records gaps
+(e.g. unsupported capability requested, repeated verification
+failure); no evolution engine acts on them yet (Principle III
+substrate).
 
 ## Relationships
 

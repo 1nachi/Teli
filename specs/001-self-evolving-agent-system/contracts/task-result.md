@@ -65,8 +65,37 @@ Payloads by kind:
 - `file_edit`: `{path, diff}` (unified diff; applied atomically, pre-image
   hash checked)
 - `file_read`: `{path, range?}`
-- `network`: `{method, url, body_ref?}` (outward by default)
-- `system`: `{operation, args}` (process, service, package operations)
+- `network`: `{method, url, headers?, body_ref?, timeout_seconds?}`
+  (outward by default). `method` is the closed enum
+  `GET|POST|PUT|PATCH|DELETE|HEAD`; `url` is an absolute
+  `https://` URL (`http://` only for a loopback host); `headers`
+  is an object of string→string with credential-bearing header
+  names (`Authorization`, `Cookie`, `X-Api-Key`, …) refused at
+  envelope validation — credentials never ride in a model-proposed
+  action; `body_ref` is an `artifact:<sha256>` reference or
+  `null`; `timeout_seconds` is capped by
+  `budgets.shell_timeout_seconds` like shell. An unknown method,
+  a non-absolute/non-https URL, or a credential header fails
+  envelope validation: the action is refused unexecuted, audited,
+  and the step is consumed.
+- `system`: `{operation, args}` where `operation` is the closed
+  enum `process_list|process_kill|service_status|service_start|
+  service_stop|package_list|package_install|package_remove|
+  disk_usage` (cycle 6 — no free-form operation string reaches an
+  executor). `args` per operation: `process_list`/`disk_usage`
+  `{path?}`; `process_kill` `{pid, signal}` with `signal` exactly
+  `TERM|KILL`; `service_status|service_start|service_stop`
+  `{service}` (unit name, no shell metacharacters);
+  `package_list` `{}`; `package_install|package_remove`
+  `{packages[]}` (non-empty package names). Classification:
+  `process_list`/`service_status`/`package_list`/`disk_usage`
+  are routine only inside the workspace/host-read rules;
+  `process_kill`/`service_start`/`service_stop`/
+  `package_install`/`package_remove` are destructive (ask) by
+  default, `package_remove` of a system package irreversible.
+  An unknown operation or malformed `args` fails envelope
+  validation exactly like an unknown network method: refused
+  unexecuted, audited, step consumed.
 - `policy_revise`: `{key, value, justification}` — AI-proposed policy
   revision (Principle I); classification below, never routine.
 
@@ -579,6 +608,56 @@ switch(old_handle, candidate_record, candidate_backend, context_tokens, lock_tok
                                                   # stop(old) -> registry resident:null
                                                   # -> start(candidate); lock never released
 ```
+
+**`chat()` request/response/error shape (cycle 6, normative)** —
+identical for every backend (ollama/llama.cpp/vllm/mlx/api/stub);
+backend differences stop at the adapter boundary:
+- Request: `messages[]` is `[{role, content}]` with `role`
+  exactly `system|user|assistant|tool` and `content` a string;
+  `tools[]` is the typed-action schema list (possibly empty for
+  shadow probes); decoding is deterministic where the backend
+  supports it (temperature 0 / fixed seed, shadow evaluation).
+- Response (returned, never raised): `{schema_version: 1,
+  content, action, finish_reason, usage, model_id, backend_id,
+  latency_ms}` where `content` is the model's text (possibly
+  empty), `action` is the parsed action envelope or `null`
+  (exactly one of a parseable action or plain content is
+  expected; an unparseable action payload is a **model failure**
+  handled by the caller, not an adapter error), `finish_reason`
+  is the closed enum `stop|tool_call|length|content_filter`,
+  `model_id`/`backend_id` name what actually answered, and
+  `latency_ms` is an integer ≥ 0.
+- `usage` is always present: `{prompt_tokens, completion_tokens,
+  total_tokens, api_calls}`. Token fields are integers ≥ 0 when
+  the backend reports them and `null` when it does not (never
+  estimated, never fabricated); `total_tokens` is
+  prompt+completion when both are known, else `null`.
+  `api_calls` is 1 per `chat()` on the `api` backend (retries
+  count each) and 0 on every local backend. Consumed counters
+  charge exactly the reported values: a `null` token field
+  charges 0 and is recorded as unreported in the step audit
+  detail — budgets never charge invented tokens (data-model.md
+  Goal consumed counters).
+- Error (raised as a typed `ChatError`, never returned as
+  content and never disguised as an empty response):
+  `{kind, retryable, message, backend_id, usage}` with `kind`
+  the closed enum `unavailable|timeout|rate_limit|auth|
+  context_length|backend_error`, `retryable` true exactly for
+  `unavailable|timeout|rate_limit`, `message` human text with no
+  credential material, and `usage` the partial usage object as
+  above (token fields `null` when nothing was reported;
+  `api_calls` still counts the attempted API call). Every
+  `ChatError` kind is an **infra failure** for shadow/routing
+  purposes (retry next backend, plan.md); a well-formed response
+  whose action/probe check fails is the **model failure** path.
+  `context_length` is infra but not retryable on the same
+  preset/context — the caller treats it as a candidate failure,
+  never by silently truncating the goal's context.
+- `metrics(handle)` returns `{load_seconds, peak_vram_mib,
+  tokens_per_second}` with each field a number or `null` when
+  the backend cannot measure it (`peak_vram_mib: null` for
+  `api`/`mlx` unified memory); metrics are advisory and never
+  feed a budget or fit decision.
 
 Backends: none primary. Each catalog preset declares
 `eligible_backends[]` as an ordered preference list (Ollama, llama.cpp,
