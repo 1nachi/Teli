@@ -65,7 +65,8 @@ library core. No server, no web UI in v1 (FR-024).
 reference host (SC-001), with the zero-download path (model already cached)
 ≤ 2 min. One local model resident at a time; control-model turns budgeted,
 not latency-optimised. Audit append must never block goal execution
-measurably (single-writer JSONL append + fsync on material events only).
+measurably (flock-serialised JSONL append across CLI invocations + fsync
+on material events only; see Cross-process mechanics).
 
 **Constraints**:
 - 8 GiB VRAM hard ceiling, ~7.4 GiB practically available after desktop;
@@ -91,7 +92,7 @@ system; see Scope & deferrals.
 | Principle | Gate | v1 design response | Status |
 |---|---|---|---|
 | I. Mission-Governed AI Operational Authority | Operator mission governs; defaults are defaults, not cages | Autonomy mode, budgets and policy live in a versioned policy file the AI may revise with audited justification; nothing in v1 hard-codes a policy the operator/AI cannot change | PASS |
-| II. Reversibility and Verified Recovery (Default) | Changes reversible, proven before promotion | Recovery points (git tag + state snapshot, hash-verified) before any live config/code change; restore drill is part of the test suite, not an aspiration | PASS |
+| II. Reversibility and Verified Recovery (Default) | Changes reversible, proven before promotion | Recovery points (git tag + state snapshot, hash-verified) before any live config/code change; restore drill is part of the test suite, not an aspiration. **Scoped claim**: "proven before promotion" in v1 covers config/policy/catalog changes (shadow-evaluation probe set + acceptance checks + verified recovery point); full isolated-copy evaluation of candidate self-changes is **not** built — FR-012 is partial, deferred with evolution, and this row must not be read as claiming it | PASS (scoped as stated) |
 | III. Evidence-Driven, Need-Based Evolution (Default) | No speculative self-modification; no model admitted on published scores alone — host constraints + local shadow evaluation required | v1 ships **no** self-evolution; it ships the evidence substrate (audit, gap records as data) evolution will later consume. SC-007 holds trivially. Model admission at bootstrap requires the local **shadow-evaluation probe set** (Bootstrap step 4: structured-output, tool-call format, short coding task with deterministic check; results audited; failure → next preset), not published scores or a bare smoke test | PASS |
 | IV. Lagged Repair Ratchet (Default) | Repair trails live system by ≥2 verified generations, slots preserved, qualification suite | v1 implements slots + preserved recovery points + deterministic recovery core, but **not** the full lag-2 ratchet/qualification suite — nothing self-modifies yet, so there is no ratchet to lag | **DEVIATION (documented, approved)** — see below |
 | V. Deterministic Safety, AI Judgment (Default) | Safety in code, judgment in model | Probe, catalog validation, approval classifier, budgets, model lock, snapshot/rollback are deterministic and unit-tested; model does planning, coding, diagnosis | PASS |
@@ -115,11 +116,16 @@ deferred):
   Fallback exists at preset level (smaller model) and routing threshold
   is defined (data-model.md). Rollback impact: none. Revisit with
   multi-model/API pools.
-No other violations. Complexity Tracking records these two deviations;
+Principle II's scoped claim (above) is recorded the same way: v1 proves
+config/policy changes before promotion; isolated-copy candidate
+evaluation arrives with self-modification, which v1 cannot perform —
+and the approval classifier makes Teli's own checkout destructive to
+write from any goal, so SC-007 holds by construction, not by trust.
+No other violations. Complexity Tracking records these deviations;
 they are deferrals with rationale, not silent non-compliance.
 
-**Post-design re-check (after Phase 1 artifacts)**: PASS with the two
-documented deviations above, unchanged by design. The data model keeps
+**Post-design re-check (after Phase 1 artifacts)**: PASS with the
+documented deviations/scoped claims above, unchanged by design. The data model keeps
 policy/autonomy as data (I), recovery points as first-class verified
 entities (II, IV-seam), gap records without an evolution engine (III),
 deterministic classifiers in contracts (V), catalog records with
@@ -128,6 +134,11 @@ the contracts; the CLI is the only external surface. Analyze remediation
 (2026-12-27) added the shadow-evaluation admission gate (III), the
 deterministic backend-selection algorithm (VI/R-03), normative classifier
 rules (V/R-08), and the resume path (FR-019) without changing scope.
+Remediation round 2 (2026-12-27, second analyze) hardened the classifier
+(allowed-option lists; Teli's own checkout destructive to write — SC-007),
+completed the queue/pause/resume lifecycle, specified cross-process
+locking/claim mechanics, and bounded shadow evaluation, still without
+changing scope.
 Terminology note: constitution "repair kernel" = this plan's "recovery
 core"; constitution text is unchanged (amendment is the operator's call).
 
@@ -136,8 +147,9 @@ core"; constitution text is unchanged (amendment is the operator's call).
 ```
                         ┌────────────────────────────────────────────┐
   operator ── CLI ────► │ teli (typer)                               │
-                        │  bootstrap | run | resume | status | audit │
-                        │  stop | mode | rollback | doctor           │
+                        │  bootstrap | run | resume | pause | status │
+                        │  audit | stop | mode | policy | rollback   │
+                        │  doctor                                    │
                         └───────┬──────────────────────┬─────────────┘
                                 │                      │
                      ┌──────────▼─────────┐   ┌────────▼───────────────┐
@@ -223,14 +235,20 @@ committed.
    research.md R-02): match host profile to a tier in `profiles.json`, walk
    that tier's preset fallback chain in `presets.json`, validate each
    candidate (license policy → model+KV ≤ usable VRAM − headroom → disk →
-   runtime present → digest known). Backend selection per preset is the
-   R-03 algorithm: walk the preset's ordered `eligible_backends[]`,
-   eliminate by policy (`allow_api`/`allow_offload`) → availability →
-   memory fit → required features, first survivor wins. First valid
+   runtime present → digest known; under `--offline`, model already
+   cached is also a validation check). Backend selection per preset is
+   the R-03 algorithm: `Preset.eligible_backends[]` is the authoritative
+   ordered list, intersected with `ModelRecord.runtime_requirements.
+   eligible_backends[]` (constraint, not a second order), then eliminate
+   by policy (`allow_api`/`allow_offload`, effective values incl. one-run
+   flag overrides) → availability (binary present + daemon reachable +
+   version in supported range) → memory fit → required features (closed
+   vocabulary, data-model.md), first survivor wins. First valid
    preset+backend wins; every rejected preset and backend candidate is
    recorded with its reason in `selection_trail[]` and audit. An explicit
-   operator `--preset` that fails validation is a hard error (exit 2, no
-   fallback — contracts/cli.md); the chain is for automatic selection.
+   operator `--preset` that fails validation — including model uncached
+   under `--offline` — is a hard error (exit 2, no fallback, no config —
+   contracts/cli.md); the chain is for automatic selection.
    Reference-tier presets declare `[ollama]` only until llama.cpp is
    provisioned on the host (R-03); hybrid-offload presets declare
    `[llama.cpp]` and require it present.
@@ -239,17 +257,36 @@ committed.
    budget cap, verify SHA-256/digest before first use (FR-020); unverified
    artifacts are never loaded. For llama.cpp presets this means the GGUF
    file: cache hit by digest, else budgeted download + SHA-256 verify,
-   same rule as every backend.
+   same rule as every backend. **Backend retry**: an acquire or
+   shadow-evaluation failure attributable to the backend (daemon error,
+   load failure, infra failure) retries the preset's **next** surviving
+   backend before advancing to the next preset; a model-attributable
+   shadow failure (below) advances the preset chain directly. Every
+   retry is recorded in `selection_trail[]`/audit with its reason.
 4. **Shadow evaluation** (Principle III admission gate — a model is not
    admitted on published scores or a bare smoke test): load the model and
-   run the fixed v1 probe set — (a) structured-output probe: respond to a
-   schema-constrained prompt with valid JSON matching the schema;
-   (b) tool-call probe: emit a well-formed typed action envelope for a
-   canned task; (c) coding probe: fix a small seeded bug in a temp
-   workspace, checked deterministically (seeded test passes). Measure
-   load time / peak VRAM / tok/s; unload. All three probes must pass;
-   results (pass/fail per probe, metrics, output artifact hashes) are
-   audit-logged. Failure → next preset in the chain. All presets
+   run the fixed, **versioned** v1 probe set (probe-set version lives in
+   the catalog, is manifest-checksummed, and is recorded in the audit
+   event `bootstrap.shadow_evaluation`) — (a) structured-output probe:
+   respond to a schema-constrained prompt with valid JSON matching the
+   schema; (b) tool-call probe: emit a well-formed typed action envelope
+   for a canned task; (c) coding probe: fix a small seeded bug, checked
+   deterministically (seeded test passes). **Bounds** (probe execution
+   runs model-written code before any approval gate exists, so it is
+   fenced like a goal action): probes run in a fresh temp workspace
+   outside Teli's checkout/state, no network, per-probe timeout
+   (default 120 s), writes confined to the temp workspace under the same
+   classifier-equivalent restrictions as goal actions (Teli-checkout
+   rule included), temp workspace deleted after. **Determinism**:
+   decoding is temperature 0 / fixed seed where the backend supports it;
+   a failed probe is retried **once** before it counts as failed, so one
+   stochastic miss does not reject a good model. **Failure kinds** are
+   distinguished and audited: infrastructure failure (backend crash,
+   timeout, OOM) → retry next backend for the same preset (step 3);
+   model failure (wrong/invalid output after retry) → next preset.
+   Measure load time / peak VRAM / tok/s; unload. All three probes must
+   pass; results (probe-set version, pass/fail per probe, retries,
+   metrics, output artifact hashes) are audit-logged. All presets
    exhausted → **safe-limited mode**: CLI works, status/audit/doctor
    work, goal execution refuses with a clear report (FR-003). The golden
    suite (US2) is the deeper evaluation; this probe set is the admission
@@ -281,23 +318,38 @@ committed.
 Deterministic classifier (`approval.py`) labels every proposed action
 `routine` / `destructive` / `irreversible` / `outward` per the normative
 rules-v1 in contracts/task-result.md: shell payloads are tokenised and
-split into compound segments (each classified, worst wins), paths are
-resolved (symlinks/`..`) against the goal workspace, unknown executables
-default to ask, and test/build runners are routine only inside the
-workspace with no network flags (they execute workspace code — routine
-because the goal implies running the operator's project, not because
-they are inert). Classification is rule-based on the typed action
-envelope, not model opinion — the model cannot talk its way past the
-gate. Modes: `ask-always`, `ask-destructive` (default), `never-ask`. In
-ask modes the CLI prompts with the exact action and its classification;
+split into compound segments (each classified, worst wins; any construct
+outside the enumerated grammar asks), routine tools carry **allowed-
+option lists** (unlisted option asks — `find -exec`, `git diff
+--ext-diff`, `pytest -p`, `make -f` outside, bare `uv run` sync risk),
+paths are resolved (symlinks/`..`) against the goal workspace, unknown
+executables default to ask, test/build runners are routine only inside
+the workspace with no network/code-loading flags (they execute workspace
+code — routine because the goal implies running the operator's project,
+not because they are inert), and **writes to Teli's own checkout
+(`src/`, `.specify/`, `.git/`, `catalog/`, `state/`, `pyproject.toml`)
+or the state directory are destructive regardless of workspace** — v1
+self-modification through the goal loop is impossible without operator
+approval, which is what makes SC-007 hold by construction.
+Classification is rule-based on the typed action envelope, not model
+opinion — the model cannot talk its way past the gate. Modes:
+`ask-always`, `ask-destructive` (default; asks on outward/irreversible
+too — normative table in contracts/task-result.md), `never-ask`
+(prompts off; budgets/audit/classification still on). In ask modes the
+CLI prompts with the exact action and its classification;
 non-interactive runs queue the action and pause the goal (exit 4) rather
-than guessing, and `teli resume` later re-presents the queued approval
-for grant/deny (contracts/cli.md). Mode changes are operator commands or
-audited AI policy revisions (Principle I). Budgets (steps, wall-clock,
-download bytes, disk; defaults in data-model.md Policy) are enforced by
-the same layer; overrides require justification text written to audit.
-Policy (`state/policy.json`) is canonical for mode/allow-flags/budgets;
-the operating configuration holds only the resolved snapshot.
+than guessing, and `teli resume` later **re-classifies** and re-presents
+the queued approval for grant/deny (contracts/cli.md). Mode/policy
+changes go through `teli mode` / `teli policy set` (persisted, audited,
+recovery point first) or audited AI policy revisions (Principle I);
+`--mode`/`--allow-api`/`--allow-offload` flags are one-run overrides
+that never persist. Budgets (steps, wall-clock, download bytes, disk;
+defaults and precedence — Policy over Preset, work-unit budget =
+min(remaining goal budget, per-unit cap) — in data-model.md Policy) are
+enforced by the same layer; overrides require justification text
+written to audit. Policy (`state/policy.json`) is canonical for
+mode/allow-flags/budgets; the operating configuration holds only the
+resolved snapshot with effective-value sources.
 
 ### Model serving on 8 GiB (FR-009)
 
@@ -325,8 +377,10 @@ the operating configuration holds only the resolved snapshot.
   the validator (at least 8 GiB spare after CPU-resident weights + KV);
   they are never selected on the 22 GiB/no-swap reference host
   (research.md R-04).
-- Remote API backend exists only behind explicit `--allow-api` / policy
-  opt-in, with the same envelope contract.
+- Remote API backend exists only behind explicit opt-in — persisted
+  `Policy.allow_api` (via `teli policy set allow_api true`) or one-run
+  `--allow-api` flag on `bootstrap`/`run` — with the same envelope
+  contract.
 
 ### Audit (FR-010, SC-005)
 
@@ -334,8 +388,11 @@ Append-only `audit.jsonl`, one JSON object per line: `ts`, `seq`, `actor`
 (operator/control/recovery/system), `event`, `goal_id`/`work_unit_id`,
 `evidence` (artifact hashes), `outcome`, `prev_hash` (hash chain so tampering
 or truncation is detectable). Material events fsync (enumerated in
-data-model.md AuditEvent). `teli audit` renders
-human-readable history; SQLite indexes it for queries but is rebuildable.
+data-model.md AuditEvent). Concurrent CLI invocations (`mode`, `stop`,
+`pause`, `policy`, `bootstrap`, the control loop) all append through one
+flock-serialised protocol (below) — `seq`/`prev_hash` allocation cannot
+race. `teli audit` renders human-readable history; SQLite indexes it for
+queries but is rebuildable.
 
 ### Recovery core — Plane 0 (User Story 3 basics, FR-011/013/017)
 
@@ -350,29 +407,59 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
 - Heartbeat file from control loop; stale heartbeat + failed health check →
   recovery core offers/enters safe mode and audit-logs the incident (FR-013).
 - v1 isolation is filesystem-level (recovery state not writable by tool
-  actions; approval gate treats `state/` and `catalog/` as destructive
-  targets). Separate-OS-user isolation and the lagged ratchet are deferred
+  actions; approval gate treats Teli's own checkout — `src/`, `.specify/`,
+  `.git/`, `catalog/`, `state/`, `pyproject.toml` — and the state
+  directory as destructive write targets from any goal workspace).
+  Separate-OS-user isolation and the lagged ratchet are deferred
   (research.md R-07) — there is no self-modification in v1 to ratchet
   against.
 - **Rollback scope**: Teli's own repo checkout + state directory only,
   never a goal workspace. A dirty Teli working tree makes rollback refuse
   (exit 2, dirty paths listed) instead of discarding operator work.
 
-### Cross-process mechanics (stop / status / queue / resume)
+### Cross-process mechanics (stop / pause / status / queue / resume)
 
-`run` executes in the foreground; `status`, `stop`, `audit`, `mode` are
-separate CLI invocations sharing `state/teli.db` (SQLite WAL) + audit.
-The goal queue is persisted in SQLite (`Goal.status = queued`), so queued
-work survives process exit. `teli stop` sets `Goal.stop_requested` in the
-DB and, if `state/run.pid` names a live process, signals it as a latency
-optimisation only; the control loop polls the flag between actions and
-before each model turn and stops cleanly (current action finishes or is
-killed per budget rules). `status` reads DB + heartbeat file, never the
-model. A goal paused on a queued approval persists its queued `Action`
-(`approval = queued`); `teli resume [GOAL_ID]` reconstructs state from
-SQLite + audit after the original process has exited, re-presents the
-queued approval for grant/deny, and continues the loop in the foreground
-(contracts/cli.md).
+`run`/`resume` execute in the foreground; `status`, `stop`, `pause`,
+`audit`, `mode`, `policy` are separate CLI invocations sharing
+`<state-dir>/teli.db` (SQLite WAL) + audit, where state-dir resolves
+once (`--state-dir` > `$XDG_STATE_HOME/teli` > `~/.local/state/teli`).
+
+- **Single-active claim**: exactly one goal is active at a time. Claiming
+  is one SQLite transaction (`BEGIN IMMEDIATE`): check no goal is
+  `planning`/`running`, then transition the claimant to `planning`.
+  `run` with another goal active persists its goal `queued` and **blocks
+  in the foreground** until it can claim; `resume` behaves the same.
+  Concurrent `resume` of the same goal therefore serialises — two loops
+  never run one goal. Queue persistence is crash recovery, not a daemon:
+  the next `run`/`resume` claims the **oldest queued goal first** (FIFO
+  pickup) before new work, so a queued goal whose invocation died is
+  never stranded; `teli resume` also accepts `queued` goals directly.
+- **Audit append lock**: every audit writer takes an exclusive `flock`
+  on `<state-dir>/audit.lock`; inside the lock it reads the tail
+  (`seq`, `prev_hash`), appends its record(s), and fsyncs if material,
+  then releases. No code path appends to `audit.jsonl` outside this
+  protocol, so the hash chain cannot fork under concurrent invocations.
+- **Stop/pause**: `teli stop`/`teli pause` set `Goal.stop_requested` /
+  `Goal.pause_requested` in the DB (the mechanism) and, as a latency
+  optimisation only, SIGTERM the control process named by the pidfile.
+  The pidfile `<state-dir>/run.pid` contains `{pid,
+  process_start_time, goal_id}` and is trusted only if the pid is alive
+  and its start time matches (pid-reuse check); stale pidfiles are
+  ignored/removed. The loop polls the flags between actions and before
+  each model turn; SIGTERM is handled by finishing/killing the current
+  action per budget rules and then honouring the flag — never by dying
+  mid-write. Stop → goal `stopped` (terminal); pause → goal `paused`
+  (`pause_reason = operator`) at the next step boundary, foreground
+  invocation exits 4.
+- **Resume**: a goal paused on a queued approval persists its queued
+  `Action` (`approval = queued`, `Goal.queued_action_id`); `teli resume
+  [GOAL_ID]` reconstructs state from SQLite + audit after the original
+  process has exited, **re-classifies** the queued action against
+  current workspace/policy/mode (showing any change, grant afresh if it
+  rose), and continues the loop in the foreground under the claim.
+  `blocked` goals re-present the blocking step with retry/replan/abandon
+  (contracts/cli.md). Deny/replan cycles consume goal step budget.
+- `status` reads DB + heartbeat file, never the model.
 
 ### Testing strategy
 
@@ -388,7 +475,8 @@ Success criteria mapping (v1 measurement proxies defined in spec.md):
 SC-001 reference-host bootstrap + ≥20 simulated host profiles;
 SC-002 golden suite ≥20 tasks, ≥90% verified-or-named-failure outcome
 accounting; SC-003 promotion audit check; SC-004 ≥20 injected failures
-(≥10 pre-/≥10 post-promotion) in drills; SC-005 audit trace query;
+(≥10 pre-/≥10 post-promotion) in drills, post-promotion restore rate
+≥95% for any n≥10 (no rounding in the operator's favour); SC-005 audit trace query;
 SC-006 not-applicable in v1, SC-007 by construction (no promoted
 improvements / no self-modification in v1 — recorded as such, not
 silently dropped). Full statistical forms remain the feature targets.
@@ -441,7 +529,10 @@ conventional; the recovery core is a module with no imports from control.
 
 ## Complexity Tracking
 
-Two documented, operator-approved deviations from constitution defaults
-(see Constitution Check for evidence/scope/rollback impact): Principle IV
-lagged ratchet and Principle VI per-ability pools, both deferred until
-self-modification / multi-model capacity exists. No other violations.
+Documented, operator-approved deviations/scoped claims from constitution
+defaults (see Constitution Check for evidence/scope/rollback impact):
+Principle IV lagged ratchet and Principle VI per-ability pools, both
+deferred until self-modification / multi-model capacity exists; and
+Principle II's scoped claim (config/policy changes proven before
+promotion in v1; isolated-copy candidate evaluation deferred with
+evolution, FR-012 partial). No other violations.

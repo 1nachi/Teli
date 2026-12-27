@@ -281,9 +281,10 @@ presets), each reaching `ready` or `safe-limited` with audited reasons and no ma
 SC-002: golden suite of ≥20 curated coding tasks; ≥90% end in verified completion or a failure
 report naming the blocking step (outcome accounting is the criterion, not raw pass rate).
 SC-004: ≥20 injected failures in drills (≥10 pre-promotion, ≥10 post-promotion); 100% of
-pre-promotion injections leave the live system unchanged, ≥95% (i.e. at most 0 of 10, rounding
-in the operator's favour is not permitted — 10/10 at this sample size) of post-promotion
-injections restore known-good/safe-limited within 5 minutes. SC-006 remains not-applicable in v1
+pre-promotion injections leave the live system unchanged, and post-promotion injections
+restore known-good/safe-limited within 5 minutes at a rate of ≥95% for any sample size
+n≥10 (failures allowed = floor(0.05·n); rounding in the operator's favour is not
+permitted — at n=10 that is 10/10, at n=20 at most 1 failure). SC-006 remains not-applicable in v1
 (no promoted improvements); SC-007 holds by construction (no self-modification) and is asserted
 in tests.
 

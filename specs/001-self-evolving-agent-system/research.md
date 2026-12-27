@@ -57,7 +57,17 @@ models already cached, no standalone `llama-server`.
   (2) availability (runtime probed present / API reachable), (3) memory
   fit (VRAM, and RAM headroom for offload per R-04), (4) required
   features (`runtime_requirements`); the **first surviving backend
-  wins**. Same catalog + same host profile + same policy therefore
+  wins**. `Preset.eligible_backends[]` is the authoritative ordered
+  list; `ModelRecord.runtime_requirements.eligible_backends[]` is a
+  constraint intersected with it, never a second order. Availability
+  means binary present + daemon reachable (where one exists) + version
+  in the catalog-declared supported range. Required features use the
+  closed vocabulary in data-model.md (`hybrid_offload`,
+  `kv_cache_control`, `structured_output`, `tool_calling`,
+  `vision_input`, `long_context`). Acquire/shadow infrastructure
+  failure retries the preset's next surviving backend before the next
+  preset; model-attributable shadow failure advances the preset chain.
+  Same catalog + same host profile + same policy therefore
   always yields the same backend. Every eliminated candidate and its
   rejection reason is recorded in
   `OperatingConfiguration.selection_trail[]` and the audit log. All

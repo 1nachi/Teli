@@ -79,8 +79,10 @@ Expected: destructive/outward actions prompt with exact command +
 classification before executing; denial leaves the system unchanged and is
 audit-logged; mode changes are audit events. In a non-interactive shell the
 goal pauses with exit 4 instead of guessing; `teli resume` (no ID) lists
-the paused goal, and `teli resume <id>` re-presents the queued approval
-for grant/deny and continues the goal.
+the paused goal, and `teli resume <id>` re-classifies and re-presents the
+queued approval for grant/deny and continues the goal. Persisted policy
+changes go through `teli policy set KEY VALUE` (audited, recovery point
+first); `--allow-api`/`--allow-offload`/`--mode` are one-run overrides.
 
 ## Scenario 5 — Recovery drill (US3, SC-003/SC-004)
 
@@ -102,13 +104,16 @@ recovery point is listed but refused.
 ```bash
 teli run "<a long-running goal>" --cwd /tmp/demo &
 teli status
+teli pause            # goal pauses at next step boundary; then:
+teli resume <id-from-status> &
 teli stop
 teli audit --goal <id-from-status>
 ```
 
-Expected: status shows active goal/work unit; stop halts safely and marks
-the goal `stopped`; audit for the goal reconstructs decisions, actions,
-evidence, and the interruption.
+Expected: status shows active goal/work unit; pause halts at a step
+boundary (`paused`, resumable after process exit), resume continues it,
+stop halts safely and marks the goal `stopped`; audit for the goal
+reconstructs decisions, actions, evidence, and the interruption.
 
 ## Scenario 7 — Test suites (no GPU required)
 

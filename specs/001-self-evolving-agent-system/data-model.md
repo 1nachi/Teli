@@ -37,15 +37,25 @@ Bootstrap verifies every file hash before use (FR-020).
 (sha256), `size_bytes`, `quantization`, `context_max`, `license`
 (spdx + commercial_use bool + notes), `capabilities[]` (coding, planning,
 vision…), `provenance[]` (benchmark, version, date, score, source URL),
-`runtime_requirements` (eligible_backends[], min_vram_mib incl. KV at preset
-context, cpu_ram_mib when hybrid offload, required backend features).
+`runtime_requirements` (eligible_backends[] — a **constraint** intersected
+with the preset's authoritative ordered list, never a second preference
+order — min_vram_mib incl. KV at preset context, cpu_ram_mib when hybrid
+offload, required backend features from the closed vocabulary:
+`hybrid_offload`, `kv_cache_control`, `structured_output`,
+`tool_calling`, `vision_input`, `long_context`; unknown feature names
+fail catalog validation).
 
 **Preset** (operating configuration candidate): `id`, `tier`,
 `control_model` (ModelRecord id), `context_tokens`, `fallback_preset_id`,
 `budgets` (see Policy), `requires[]` (runtime names),
-`eligible_backends[]` (**ordered preference list** — validator eliminates
-by policy → availability → memory fit → required features and picks the
-first survivor; research.md R-03), `offload` (none | hybrid; hybrid
+`eligible_backends[]` (**authoritative ordered preference list** —
+validator intersects with `ModelRecord.runtime_requirements.
+eligible_backends[]`, then eliminates by policy → availability → memory
+fit → required features and picks the first survivor; research.md R-03.
+Availability per backend means: binary/runtime present **and** daemon
+reachable where one exists (e.g. Ollama API answering) **and** version
+inside the catalog-declared supported range — present-but-down or
+unprovisioned-version is unavailable, with that reason recorded), `offload` (none | hybrid; hybrid
 requires `allow_offload` + validator RAM-headroom pass, research.md
 R-04). Reference-tier presets declare `[ollama]` only until llama.cpp
 provisioning exists; hybrid-offload presets declare `[llama.cpp]`
@@ -62,7 +72,10 @@ with its SHA-256 and verified at bootstrap (FR-020).
 
 Selected preset + resolved values: `preset_id`, `control_model` (id +
 digest), `backend`, `context_tokens`, `autonomy_mode`, `allow_api` (bool,
-default false), `allow_offload` (bool, default false), `budgets`, `selected_at`, `selection_trail[]`
+default false), `allow_offload` (bool, default false),
+`effective_value_sources` (per allow-flag/mode/budget: `flag` one-run
+override vs `policy` persisted default, so flag-driven snapshot/policy
+divergence is explained), `budgets`, `selected_at`, `selection_trail[]`
 (ordered records of every rejected preset **and** every rejected backend
 candidate, each with its rejection reason, plus the winning preset/backend
 and the rule that selected it). Written by bootstrap; changes create a
@@ -90,9 +103,18 @@ require_commercial_use: false}` — a model with unknown/unrecorded license
 is rejected; commercial-use permission is recorded in the catalog but
 not required for the single-operator local default (tighten via policy).
 `budgets`: `max_steps_per_goal: 100`, `max_wall_seconds_per_goal: 3600`,
+`max_steps_per_work_unit: 20`, `max_wall_seconds_per_work_unit: 900`,
 `max_download_bytes: 21474836480` (20 GiB per acquire),
 `max_disk_bytes_state: 53687091200` (50 GiB state ceiling),
-`max_shell_seconds: 600` per shell action. Thresholds:
+`max_shell_seconds: 600` per shell action.
+**Budget precedence**: `Policy.budgets` overrides `Preset.budgets`
+(preset values are defaults for a fresh policy only); the config snapshot
+records the effective values + source. A work unit's budget is
+`min(remaining goal budget, per-work-unit cap)` for both steps and wall
+seconds, recomputed at work-unit start; deny/replan cycles and retries
+consume goal steps. Exhausting goal budget ends the goal `failed` naming
+the budget, never silently extends it (override = audited policy revision
+or explicit operator grant). Thresholds:
 `gap_failure_threshold: 3` (verified failures of the same capability /
 acceptance check before a GapRecord is created; an unsupported-capability
 request records a gap immediately), `routing_fallback_threshold: 2`
@@ -104,15 +126,24 @@ FR-008).
 `id`, `text`, `cwd`, `acceptance` (operator check command / criteria text),
 `status` (`queued|planning|running|paused|blocked|verified|failed|stopped`),
 `created_at`, `finished_at`, `outcome_summary`, `evidence_refs[]`,
-`stop_requested` (bool, default false — set by `teli stop` in a separate
-process, polled by the control loop; see plan.md cross-process mechanics).
+`retry_of` (goal id or null — a retry is a new goal, terminal states are
+never reopened), `mode_override` (autonomy mode or null; per-goal
+`--mode`, never writes policy), `stop_requested` / `pause_requested`
+(bools, default false — set by `teli stop`/`teli pause` in a separate
+process, polled by the control loop; see plan.md cross-process
+mechanics), `pause_reason` (`approval|operator|null`),
+`blocked_reason` (blocking step text or null), `queued_action_id`
+(action awaiting approval or null — what `teli resume` lists and
+re-presents).
 
 State transitions: queued → planning → running ⇄ paused/blocked →
-verified | failed | stopped. Terminal states are final; a retry is a new
-goal linked by `retry_of`. `paused` (approval queued, or operator pause)
-is exited only via `teli resume`, which reconstructs goal state from
-SQLite + audit after process exit and re-presents any queued approval
-for grant/deny (contracts/cli.md).
+verified | failed | stopped; queued/paused/blocked → stopped directly.
+Terminal states are final. `paused` (approval queued, or operator pause
+via `teli pause`) and `blocked`/`queued` are exited via `teli resume`
+(or FIFO queue pickup by the next `run`/`resume`), which reconstructs
+goal state from SQLite + audit after process exit, re-classifies any
+queued approval, and re-presents it for grant/deny (contracts/cli.md).
+Exactly one goal holds the single-active claim at a time (plan.md).
 
 ## WorkUnit (SQL: `work_units`) — FR-004/007
 
@@ -135,7 +166,10 @@ truncated inline preview).
 ## Capability (JSON: `catalog/abilities.json`, manifest-checksummed) — FR-008
 
 `id` (coding, terminal, verification; gui/browser present as
-`status: deferred`), `description`, `providers[]` (model ids / tool names),
+`status: deferred`), `status` (closed enum: `active` — routable in v1;
+`deferred` — registered seam only, requesting it records a GapRecord;
+`unavailable` — provider missing on this host, routing falls back),
+`description`, `providers[]` (model ids / tool names),
 `acceptance` (golden suite reference). v1 routing: operating configuration's
 control model is the provider; fallback = next preset's model.
 
@@ -154,13 +188,19 @@ from audit, goals, work units.
 `work_unit_id`, `detail` (structured), `evidence[]` (artifact hashes),
 `outcome`, `prev_hash`, `hash` (sha256 of canonical record + prev_hash).
 Append-only; hash chain makes truncation/tampering detectable. Material
-events fsync before the action they describe proceeds. **Material
-(fsync) events**: `bootstrap.*` selection/readiness, `goal.*` lifecycle
+events fsync before the action they describe proceeds. Appends from
+concurrent CLI invocations are serialised by an exclusive `flock` on
+`state/audit.lock`: read tail (`seq`, `prev_hash`) + append + fsync-if-
+material all happen inside the lock, so `seq` allocation and the hash
+chain cannot race (plan.md cross-process mechanics). **Material
+(fsync) events**: `bootstrap.*` selection/readiness including
+`bootstrap.shadow_evaluation` (probe-set version, per-probe pass/fail,
+retry/infra-vs-model failure), `goal.*` lifecycle
 transitions, `action.classified` when classification ≠ routine,
 `action.approved`/`action.denied`/`action.queued`, `policy.*` revisions,
 `mode.changed`, `recovery.*` (point created/verified, promote, rollback,
-safe-mode), `gap.recorded`, `budget.override`, `goal.stopped`,
-`goal.resumed`. Routine action completions and progress events append
+safe-mode), `gap.recorded`, `budget.override`, `goal.paused`,
+`goal.stopped`, `goal.resumed`. Routine action completions and progress events append
 without fsync.
 
 ## RecoveryPoint (SQL `recovery_points` + FS snapshot dir) — FR-011/017

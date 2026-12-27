@@ -16,9 +16,10 @@ required but no interactive terminal (action queued, goal paused).
 
 ## Commands
 
-### `teli bootstrap [--offline] [--preset ID] [--allow-offload]`
+### `teli bootstrap [--offline] [--preset ID] [--allow-offload] [--allow-api]`
 Probe host, select operating configuration from catalog, acquire/verify
-model, run the shadow-evaluation probe set (plan.md Bootstrap step 4),
+model, run the shadow-evaluation probe set (plan.md Bootstrap step 4 — bounded,
+versioned, deterministic-decoding admission gate),
 write config + recovery point S0.
 - `--offline`: never touch network; use cached models only.
 - `--preset`: operator override of selection (still validated). An
@@ -26,8 +27,19 @@ write config + recovery point S0.
   the rejection reasons, no fallback, no config written — the operator
   asked for that preset, silently substituting another would lie. The
   fallback chain applies only to automatic selection.
-- `--allow-offload`: permit hybrid CPU/GPU offload presets; still refused
-  unless the validator RAM-headroom check passes (research.md R-04).
+- `--allow-offload` / `--allow-api`: one-run overrides permitting hybrid
+  offload presets / the remote-API backend for this bootstrap. Flags never
+  persist: the persisted defaults are `Policy.allow_offload` /
+  `Policy.allow_api` (set via `teli policy set`, below); a flag overrides
+  policy for this invocation only, and the config snapshot records the
+  effective values **and their source** (`flag` vs `policy`) so snapshot/
+  policy divergence from a flag is explained, not an audit anomaly.
+  Offload still refused unless the validator RAM-headroom check passes
+  (research.md R-04).
+- Explicit `--preset` whose model is not cached under `--offline` is a
+  validation failure: **exit 2**, reason named, no config written (a known
+  digest is not a cached model). Automatic selection instead walks the
+  chain past uncached presets when offline.
   Backend is selected by the deterministic ordered-preference algorithm
   (R-03), none primary, and reported in the output with the rejection
   reasons for every eliminated preset/backend candidate.
@@ -37,16 +49,27 @@ write config + recovery point S0.
 - Exit 0 if ready; 3 if safe-limited (still a successful bootstrap);
   2 if an explicit `--preset` is invalid; 1 on hard failure.
 
-### `teli run "<goal>" [--cwd DIR] [--accept "<command>"] [--mode MODE]`
-Submit a goal and execute it in the foreground (queueing if another goal is
-active). Streams work-unit progress; approval prompts appear inline in ask
-modes. Ends with verified-completion evidence summary or failure report
-naming the blocking step.
+### `teli run "<goal>" [--cwd DIR] [--accept "<command>"] [--mode MODE] [--allow-api]`
+Submit a goal and execute it in the foreground. Streams work-unit
+progress; approval prompts appear inline in ask modes. Ends with
+verified-completion evidence summary or failure report naming the
+blocking step.
+- **Queueing**: one goal is active at a time (single-active claim,
+  plan.md cross-process mechanics). If another goal is active, this goal
+  is persisted `queued` and the invocation **blocks in the foreground**
+  until its turn, then executes and exits with its own outcome — there is
+  no "queued" exit code and no daemon. Queue persistence in SQLite is
+  crash recovery: if a blocking invocation dies, its goal stays `queued`
+  and the next `run`/`resume` claims the oldest queued goal first (FIFO)
+  before starting new work, so queued goals are never stranded.
 - `--accept`: deterministic acceptance command run in `--cwd`; exit 0 =
   criterion met. Without it, acceptance is the work units' own checks.
-- `--mode`: per-goal autonomy mode override (audited).
-- Exit 0 verified · 1 failed · 4 paused awaiting approval (non-interactive;
-  the queued action and goal state persist — continue with `teli resume`).
+- `--mode`: per-goal autonomy mode override (`Goal.mode_override`,
+  audited; does not change the policy default).
+- `--allow-api`: one-run override as on `bootstrap`; never persists.
+- Exit 0 verified · 1 failed · 3 safe-limited refusal · 4 paused
+  awaiting approval (non-interactive; the queued action and goal state
+  persist — continue with `teli resume`).
 
 ### `teli status [--goal ID]`
 System state: readiness, active configuration, model residency, active/
@@ -57,31 +80,69 @@ goal's work units and evidence references.
 Render audit history (human table or `--json` lines). Read-only; works in
 safe-limited mode.
 
+### `teli pause [--goal ID]`
+Operator pause (FR-019): sets `Goal.pause_requested` in SQLite; the
+control loop pauses at the next step boundary (current action finishes,
+no new action starts), persists state, marks the goal `paused` with
+`pause_reason = operator`, audit-logs `goal.paused`, and the foreground
+`run`/`resume` invocation exits 4. Without `--goal`, pauses the active
+goal. Exit 0 pause requested/recorded · 2 no such/active goal. Continue
+with `teli resume`.
+
 ### `teli stop [--goal ID]`
-Pause/stop active work safely: current action finishes or is killed per
-budget rules, goal marked `stopped`, interruption audit-logged (FR-019).
-Without `--goal`, stops the active goal. Cross-process: `stop` runs as
-its own invocation; it sets `Goal.stop_requested` in SQLite (and signals
-the pid in `state/run.pid` if present); the control loop polls the flag
-between actions and before each model turn, then stops cleanly. The flag
-is the mechanism; the signal is only a latency optimisation.
+Stop active work safely: current action finishes or is killed per
+budget rules, goal marked `stopped` (terminal), interruption
+audit-logged (FR-019). Without `--goal`, stops the active goal; stopping
+a `queued`/`paused`/`blocked` goal marks it `stopped` directly.
+Cross-process: `stop`/`pause` run as their own invocations; they set
+`Goal.stop_requested`/`Goal.pause_requested` in SQLite and, if the
+pidfile (below) names a verified live control process, send it SIGTERM
+as a latency optimisation only — the DB flag is the mechanism, the loop
+polls it between actions and before each model turn, and SIGTERM is
+handled by finishing/killing the current action per budget rules, never
+by dying mid-write.
 
 ### `teli resume [GOAL_ID]`
-Continue a `paused`/`blocked` goal (FR-019). With no ID, lists paused/
-blocked goals with their blocking reason and exits 0. With an ID:
+Continue a `queued`/`paused`/`blocked` goal (FR-019). With no ID, lists
+queued/paused/blocked goals with their reason and exits 0. With an ID —
+or, if older goals are `queued`, those first (FIFO pickup, see `run`) —
 reconstructs goal/work-unit/action state from SQLite + audit (works
-after the original `run` process has exited), shows any queued approval
-action with its classification, and prompts grant/deny in ask modes
-(grant executes that exact action, then the loop continues; deny marks
-the action denied and the loop replans around it). In a non-interactive
-shell with a queued approval still pending, exits 4 again without
-guessing. Exit 0 verified · 1 failed · 2 unknown/not-paused goal ·
-3 safe-limited · 4 still awaiting approval. Resume is audit-logged
-(`goal.resumed`, actor=operator).
+after the original `run` process has exited) and continues in the
+foreground under the single-active claim; a second concurrent `resume`
+of the same goal, or `resume` while another goal is active, blocks
+until its turn like `run` (it never runs two loops on one goal).
+- Queued approval: the action is **re-classified** against current
+  workspace/policy/mode and shown with its classification. If
+  classification or context changed since queueing, the change is shown
+  and grant must be given afresh; grant then executes that exact action
+  and the loop continues. Deny marks the action denied and the loop
+  replans; each deny/replan consumes goal step budget.
+- `blocked` goal (no queued approval): re-presents the failure/blocking
+  step and offers retry (same work unit), replan (new decomposition), or
+  abandon (goal `failed` with the blocking step named); non-interactive
+  resume of a blocked goal exits 4 without guessing.
+- Operator-paused goal: simply continues the loop.
+In a non-interactive shell with a queued approval still pending, exits
+4 again without guessing. Exit 0 verified · 1 failed · 2 unknown goal or
+goal not in a resumable state · 3 safe-limited · 4 still awaiting
+approval/operator choice. Resume is audit-logged (`goal.resumed`,
+actor=operator).
 
 ### `teli mode [ask-always|ask-destructive|never-ask]`
-Show or set the default autonomy mode (FR-023). Setting is audit-logged
-with actor=operator.
+Show or set the default autonomy mode (FR-023; sugar for
+`teli policy set autonomy_mode …`). Setting is audit-logged with
+actor=operator and creates a recovery point first (T056 path).
+
+### `teli policy [show | set KEY VALUE]`
+Show the effective policy, or set one persisted policy key (FR-021/023):
+`autonomy_mode`, `allow_api`, `allow_offload`, `license_policy.*`,
+`budgets.*`, `gap_failure_threshold`, `routing_fallback_threshold`.
+Values are validated against data-model.md `Policy`; unknown keys or
+invalid values exit 2 with the reason, nothing written. Setting is
+audit-logged (`policy.revised`, actor=operator, old → new) and creates
+a recovery point first. This is the only persisted-policy surface;
+`--allow-api`/`--allow-offload`/`--mode` flags are one-run overrides and
+never write policy.
 
 ### `teli rollback [--to POINT] [--list]`
 List verified recovery points, or roll back code/config/state pointer to
@@ -103,5 +164,12 @@ Works in safe-limited mode; this is the recovery core's front door.
 - `status`, `audit`, `doctor`, `rollback` never require a loaded model.
 - No command silently changes policy, mode, or configuration: every change
   is an audit event with actor and justification.
+- State directory resolves once (`--state-dir` > `$XDG_STATE_HOME/teli` >
+  `~/.local/state/teli`); the pidfile is `<state-dir>/run.pid` containing
+  `{pid, process_start_time, goal_id}`. A pidfile is trusted only if the
+  pid is alive **and** its start time matches (pid-reuse check); stale
+  pidfiles are ignored and removed. Audit appends from concurrent
+  invocations are serialised by the flock protocol in plan.md — no
+  invocation writes `audit.jsonl` outside it.
 - `--json` output is a single JSON object per invocation (except `audit`,
   which emits JSONL), schema-versioned with `schema_version: 1`.
