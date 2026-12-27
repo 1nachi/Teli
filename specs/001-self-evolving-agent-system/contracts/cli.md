@@ -93,9 +93,9 @@ closed set; refusal → code mapping is exhaustive):
 | `rollback` | 0 rollback object | 2 → `no_recovery_point` (none in state `verified`), `invalid_state` (unknown/`corrupt`/`unverified`/`retired` `--to` with `details.state`, dirty tree, schema downgrade), `interlock` (active/queued goals), `maintenance_timeout`, `not_bootstrapped`; 1 → `rollback_failed` | 1 → `integrity_failure` (corrupt audit — rollback cannot be audited, nothing touched; corrupt DB without `--force`); corrupt readiness/config/safe-mode repaired by the rollback itself |
 | `doctor` plain | 0 healthy / 1 integrity problems — doctor object in both cases (`healthy` distinguishes), never the error object | 2 → `not_bootstrapped` (truly unbootstrapped only — safe-limited/safe-mode-without-config doctor works), `maintenance_timeout` (nothing written) | 1 doctor object (integrity problems incl. every corruption; safe mode entered); corrupt audit: doctor object, safe mode still entered, **no `doctor-last.json`, no audit append** (data-model.md) |
 | `doctor --safe` | 0 doctor object (safe mode applied or already present; `healthy` honest) | 2 → `not_bootstrapped`, `maintenance_timeout` | 0 doctor object, `healthy: false` on corruption; corrupt audit: safe-mode file written, no `doctor-last.json`/audit append, warning stated |
-| `doctor --clear-safe` | 0 cleared/healthy-no-safe-mode, 1 integrity problems (safe mode remains, or is entered if none was present) — doctor object both cases | 2 → `not_bootstrapped`, `maintenance_timeout` (safe mode untouched) | 1 doctor object, safe mode remains (any integrity problem incl. corrupt audit/point not retired); corrupt audit: no `doctor-last.json`/audit append |
-| `doctor --stop-daemon` | 0 doctor object (daemon stopped, healthy); 1 doctor object (daemon stopped, integrity problems, safe mode entered) | 2 → `goal_active`, `daemon_external`, `daemon_not_recorded` (incl. safe-limited/no-config), `maintenance_timeout`, `not_bootstrapped` — eligibility refusals write no `doctor-last.json`/`doctor.checked` | 1 → `integrity_failure` error object before acting (corrupt audit — daemon untouched); other integrity problems: 1 doctor object, daemon stopped, safe mode entered; stale record + reachable replacement: 2 `daemon_external` |
-| `doctor --retire-point S<n> --justification TEXT` | 0 doctor object (point retired, no other integrity problem), 1 doctor object (point retired, other integrity problems remain; safe mode untouched either way) | 2 → `usage` (missing/empty `--justification`), `invalid_state` (unknown point or state `verified`/`unverified`/`retired`, `details.state` named), `maintenance_timeout`, `not_bootstrapped` | 1 → `integrity_failure` before acting (corrupt audit — acknowledgement cannot be recorded, point not retired); corrupt DB does not block retirement (audit is the record, DB row is its index) |
+| `doctor --clear-safe` | 0 cleared/healthy-no-safe-mode, 1 integrity problems (safe mode remains, or is entered if none was present) — doctor object both cases | 2 → `not_bootstrapped`, `maintenance_timeout` (safe mode untouched) | 1 doctor object, safe mode remains (any integrity problem incl. corrupt audit/point not retired; mid-run corruption after the clear restores/enters safe mode — doctor section); corrupt audit: no `doctor-last.json`/audit append |
+| `doctor --stop-daemon` | 0 doctor object (daemon stopped, healthy); 1 doctor object (daemon stopped, integrity problems, safe mode entered) | 2 → `goal_active`, `daemon_external`, `daemon_not_recorded` (incl. safe-limited/no-config), `maintenance_timeout`, `not_bootstrapped` — eligibility refusals write no `doctor-last.json`/`doctor.checked` | 1 → `integrity_failure` error object before acting (corrupt audit — daemon untouched; mid-run corruption detected after the stop: 1 doctor object, stop stands, safe mode entered, no `doctor-last.json`/append — doctor section); other integrity problems: 1 doctor object, daemon stopped, safe mode entered; stale record + reachable replacement: 2 `daemon_external` |
+| `doctor --retire-point S<n> --justification TEXT` | 0 doctor object (point retired, no other integrity problem), 1 doctor object (point retired, other integrity problems remain; safe mode untouched either way) | 2 → `usage` (missing/empty `--justification`), `invalid_state` (unknown point or state `verified`/`unverified`/`retired`, `details.state` named), `maintenance_timeout`, `not_bootstrapped` | 1 → `integrity_failure` before acting (corrupt audit — acknowledgement cannot be recorded, point not retired; mid-run corruption detected after `recovery.point_retired`: 1 doctor object, retirement stands, no `doctor-last.json`/`doctor.checked` — doctor section); corrupt DB does not block retirement (audit is the record, DB row is its index) |
 
 **Corrupt state and malformed inputs (cycle 5, per-command paths completed cycle 6, normative)** —
 `integrity_failure` (exit 1, error object unless the command's
@@ -266,15 +266,31 @@ data-model.md RecoveryPoint).
   structural/skeleton catalog is `integrity_failure` exit 1,
   never safe-limited, and no point is allocated. If a live
   generation exists and the repo catalog manifest differs from
-  its copy, the exact order (data-model.md acceptance ordering)
+  its copy (a missing copy or the legacy-unknown marker differs,
+  `from_catalog_version: null` — the repo manifest is never
+  installed beside a legacy generation's old config outside a
+  bootstrap candidate; data-model.md generation carry-over), the
+  order (data-model.md acceptance ordering)
   is selection/shadow/candidate-check → pre-change
   `catalog_change` point (acceptance `catalog_manifest`) of the
-  still-live state → swap → post-selection `bootstrap` point;
+  still-live state → swap → post-selection `bootstrap` point →
+  readiness write → safe-mode clear → `recovery.promoted` →
+  `recovery.safe_mode_cleared` iff cleared → `gap.closed` sweep
+  → `bootstrap.ready` (relative audit order; only the
+  intervening events data-model.md AuditEvent enumerates);
   failures before the pre-change point allocate none, a
   pre-change point failure aborts before the swap, and a
   post-selection point failure rolls the swap back retaining
   the verified pre-change point (both exit 1
-  `recovery_point_failed`, previous state intact). With no live
+  `recovery_point_failed`, previous state intact). A swap,
+  readiness-write, or safe-mode-clear failure compensates
+  likewise (swap back, recorded readiness/safe-mode restored,
+  candidate removed, both points retained, no
+  `recovery.promoted`/`gap.closed`/`bootstrap.ready`), exit 1
+  `hard_failure` with `details.previous_retained: true` and
+  `bootstrap.failed` audited, no automatic retry; a failed
+  compensation enters safe mode, `previous_retained: false`
+  (data-model.md). With no live
   generation or an unchanged manifest there is no pre-change
   point. The reported `recovery_point_id` (output, `--json`,
   `bootstrap.ready`, `recovery.promoted`) is always the
@@ -793,6 +809,23 @@ integrity, and the daemon object is `null`.
   with a torn fragment trailing it: verification precedes
   truncation, so the fragment is left in place and nothing is
   truncated or appended; only an only-torn tail is truncated.
+  **Corruption appearing mid-run** (after the initial checks;
+  the verification gate is re-applied immediately before each
+  form's act and before the final `doctor-last.json`/append —
+  data-model.md DoctorRecord, normative per form): `--safe`
+  still writes safe mode, exit 0 doctor object `healthy: false`;
+  `--clear-safe` does not clear (or restores/enters safe mode if
+  detected after the clear), exit 1 doctor object;
+  `--stop-daemon` refuses exit 1 `integrity_failure` error
+  object before SIGTERM, or — detected after the stop — the
+  stop stands, safe mode is entered, exit 1 doctor object;
+  `--retire-point` refuses exit 1 `integrity_failure` before
+  `recovery.point_retired`, or — detected after it — the
+  retirement stands, exit 1 doctor object with
+  `retired_point_id`, safe mode untouched. In every mid-run
+  case no `doctor-last.json` is written and no event is appended
+  after detection; `problems[]` carries the `audit_chain`
+  integrity entry and `warnings[]` names the skipped writes.
 - `--json` fields: `{schema_version, healthy, readiness,
   problems[{check, severity, detail, remedy}],
   advisories[{check, severity, detail, remedy}], daemon, warnings[]}`
