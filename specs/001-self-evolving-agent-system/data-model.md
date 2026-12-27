@@ -933,7 +933,10 @@ swap) → `recovery.point_created` → `recovery.point_verified`
 `bootstrap.ready`/`bootstrap.safe_limited`/`bootstrap.failed` is
 normative, and the only events that may intervene in that sequence
 are `audit.tail_truncated` (before `bootstrap.started`, when the
-initial append truncates an only-torn tail),
+initial append truncates an only-torn tail; or, on the failure
+path, immediately before `bootstrap.failed`, when the
+generalized compensation rule's verify-then-truncate clears an
+only-torn fragment left by a torn append),
 `backend.daemon_started` (between `bootstrap.selected` and
 `bootstrap.shadow_evaluation`, when acquire starts a daemon),
 `recovery.safe_mode_cleared` and `gap.closed` (each after

@@ -1257,7 +1257,7 @@ this fallback chain is the only one, everywhere). Global options
   | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
   | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
   | Generation id allocation (`gen-<ULID>`) | maintenance exclusive (candidate build) | section bound | n/a | collision regenerates the id; never reuses/overwrites a generation dir | `recovery.promoted.detail.generation_id` |
-  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | missing/corrupt/stale index is advisory only, never integrity; next write-capable command rebuilds it from `audit.jsonl` under the audit flock (doctor on a corrupt audit appends nothing and does not rebuild); read-only commands never rebuild/create/write it, scan JSONL directly, and report it only as stated (status `warnings[]` `audit_index: …`, audit stderr warning / no extra `--json` line, other read-only commands no field; exit codes unchanged) | none |
+  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | missing (beside an existing audit log)/corrupt/stale index is advisory only, never integrity; next write-capable command rebuilds it from `audit.jsonl` under the audit flock (doctor on a corrupt audit appends nothing and does not rebuild); read-only commands never rebuild/create/write it, scan JSONL directly, and report it only as stated (status `warnings[]` `audit_index: …`, audit stderr warning / no extra `--json` line, other read-only commands no field; exit codes unchanged) | none |
   | Routing charge reconciliation (`Goal.charge_reconciled_seq`) | maintenance shared, inside reclaim/resume-claim transaction | claim wait bound | yes | applied exactly once by seq; timeout = claim timeout, charges remain in audit for the next attempt | `routing.charge_recorded` (the source events) |
 
   **`run` eligibility + insertion are atomic (cycle 4)**: readiness
@@ -1308,10 +1308,11 @@ this fallback chain is the only one, everywhere). Global options
     update it under the audit flock after appending; read-only
     commands use it only when `indexed_through_seq` reaches the
     audit tail, otherwise they scan `audit.jsonl` directly and
-    write nothing. A missing/corrupt/stale index is a doctor
-    advisory; the next write-capable command rebuilds it from the
-    JSONL under the audit flock. Queries (`audit --goal`, status
-    gap counts) must return identical results with or without it.
+    write nothing. A missing (beside an existing audit log)/
+    corrupt/stale index is a doctor advisory; the next
+    write-capable command rebuilds it from the JSONL under the
+    audit flock. Queries (`audit --goal`, status gap counts)
+    must return identical results with or without it.
     **Read-only reporting of a bad index (normative)**: a corrupt
     index (unreadable, schema-mismatched, or
     `indexed_through_seq` beyond the audit tail), a missing

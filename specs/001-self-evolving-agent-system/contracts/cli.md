@@ -503,11 +503,11 @@ pidfile); never requires or starts a model/daemon.
   corrupt/unreadable; `warnings[]` carries advisory facts status
   can see read-only (stale daemon record beside a reachable
   replacement, torn audit tail, catalog changed since promotion,
-  and a missing/corrupt/stale audit index as one
-  `audit_index: <text>` entry — advisory only, never in
-  `integrity_problems[]`, exit still 0, values derived by
-  scanning `audit.jsonl`/the DB, and the index is never
-  rebuilt, created, or written by `status`)
+  and a missing (beside an existing audit log)/corrupt/stale
+  audit index as one `audit_index: <text>` entry — advisory
+  only, never in `integrity_problems[]`, exit still 0, values
+  derived by scanning `audit.jsonl`/the DB, and the index is
+  never rebuilt, created, or written by `status`)
   without clearing or truncating anything.
 - Exit 0 (including unbootstrapped, safe-limited, safe-mode, and no
   active goal) · 2 unknown `--goal` ID or unreadable state dir.
@@ -520,14 +520,14 @@ truncates a torn tail**: a torn last line is reported as a warning
 valid prefix is rendered; the next write-capable command (closed
 enumeration, data-model.md — `doctor` included) truncates it
 after verifying the prefix (a corrupt prefix is never truncated,
-data-model.md). A missing/corrupt/stale audit index
-(`state/audit-index.db`, a cache, never a source) changes
-nothing `audit` renders: it scans `audit.jsonl` directly, never
-rebuilds/creates/writes the index, warns on stderr naming
-`audit_index` in human mode, adds **no extra final line** in
-`--json` mode, and its exit code is decided by the audit chain
-alone (plan.md writer matrix). Works in
-safe-limited and safe mode.
+data-model.md). A missing (beside an existing audit log)/
+corrupt/stale audit index (`state/audit-index.db`, a cache,
+never a source) changes nothing `audit` renders: it scans
+`audit.jsonl` directly, never rebuilds/creates/writes the
+index, warns on stderr naming `audit_index` in human mode,
+adds **no extra final line** in `--json` mode, and its exit
+code is decided by the audit chain alone (plan.md writer
+matrix). Works in safe-limited and safe mode.
 Exit 0 · 2 not bootstrapped / unknown `--goal`.
 
 ### `teli pause [--goal ID]`
