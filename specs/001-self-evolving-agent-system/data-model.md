@@ -46,7 +46,7 @@ offload, required backend features from the closed vocabulary:
 fail catalog validation).
 
 **Preset** (operating configuration candidate): `id`, `tier`,
-`control_model` (ModelRecord id), `context_tokens`, `fallback_preset_id`,
+`control_model` (ModelRecord id), `context_tokens`,
 `budgets` (see Policy), `requires[]` (runtime names),
 `eligible_backends[]` (**authoritative ordered preference list** —
 validator intersects with `ModelRecord.runtime_requirements.
@@ -65,8 +65,27 @@ provisioning exists; hybrid-offload presets declare `[llama.cpp]`
 below) is a catalog file like any other — listed in `Manifest.files`
 with its SHA-256 and verified at bootstrap (FR-020).
 
+**BackendRecord** (`catalog/backends.json`, manifest-checksummed like
+every catalog file): `id` (`ollama` | `llama.cpp` | `vllm` | `mlx` |
+`api`), `provides_features[]` (closed vocabulary, same as
+`ModelRecord.runtime_requirements` required features — the validator's
+required-features elimination checks required ⊆ provided),
+`supported_version_range` (semver range the adapter is known to work
+with; a probed version outside it is unavailable, reason recorded),
+`daemon` (endpoint kind or null). Backend facts live here, not hard-coded
+in adapters, so a version-range/feature update is a catalog change.
+
+**ProbeSet** (`catalog/probes.json`, manifest-checksummed):
+`probe_set_version`, `probes[]` (id, kind
+structured-output|tool-call|coding, prompt/fixture, deterministic check,
+per-probe timeout default 120 s). This is the shadow-evaluation admission
+set (plan.md Bootstrap step 4); its version is recorded in
+`bootstrap.shadow_evaluation`.
+
 **Profile/Tier**: `id`, match rules (min VRAM, ISA, RAM), `preset_chain[]`
-(ordered fallback), `envelope` (usable VRAM budget, KV headroom).
+(ordered fallback — **the sole chain definition**; presets carry no
+fallback pointer of their own), `envelope` (usable VRAM budget, KV
+headroom).
 
 ## OperatingConfiguration (JSON: `state/config.json`) — FR-002
 
@@ -105,8 +124,29 @@ not required for the single-operator local default (tighten via policy).
 `budgets`: `max_steps_per_goal: 100`, `max_wall_seconds_per_goal: 3600`,
 `max_steps_per_work_unit: 20`, `max_wall_seconds_per_work_unit: 900`,
 `max_download_bytes: 21474836480` (20 GiB per acquire),
-`max_disk_bytes_state: 53687091200` (50 GiB state ceiling),
-`max_shell_seconds: 600` per shell action.
+`max_state_bytes: 53687091200` (50 GiB state ceiling),
+`shell_timeout_seconds: 600` per shell action.
+
+**Settable policy surface (closed enumeration)** — `teli policy set KEY
+VALUE` and AI `policy_revise` accept exactly these keys, validated to
+type/bounds before anything is written (unknown key / out-of-bounds =
+exit 2 / refused revision, nothing written):
+`autonomy_mode` (enum `ask-always|ask-destructive|never-ask`),
+`allow_api` (bool), `allow_offload` (bool),
+`budgets.max_steps_per_goal` (int 1..10000),
+`budgets.max_wall_seconds_per_goal` (int 60..86400),
+`budgets.max_steps_per_work_unit` (int 1..1000),
+`budgets.max_wall_seconds_per_work_unit` (int 10..86400),
+`budgets.max_download_bytes` (int 0..1099511627776),
+`budgets.max_state_bytes` (int 104857600..1099511627776),
+`budgets.shell_timeout_seconds` (int 1..3600),
+`license_policy.require_known_license` (bool),
+`license_policy.require_commercial_use` (bool),
+`gap_failure_threshold` (int 1..100),
+`routing_fallback_threshold` (int 1..100).
+AI revision is the typed `policy_revise` action (contracts/
+task-result.md): destructive-classified, and the AI may never move
+`autonomy_mode` to a less-asking mode without operator approval.
 **Budget precedence**: `Policy.budgets` overrides `Preset.budgets`
 (preset values are defaults for a fresh policy only); the config snapshot
 records the effective values + source. A work unit's budget is
@@ -132,12 +172,29 @@ never reopened), `mode_override` (autonomy mode or null; per-goal
 (bools, default false — set by `teli stop`/`teli pause` in a separate
 process, polled by the control loop; see plan.md cross-process
 mechanics), `pause_reason` (`approval|operator|null`),
-`blocked_reason` (blocking step text or null), `queued_action_id`
+`blocked_reason` (blocking step text or null; the value `interrupted`
+marks a stale-claim reclaim, below), `queued_action_id`
 (action awaiting approval or null — what `teli resume` lists and
-re-presents).
+re-presents), `queued_at` + `seq` (FIFO claim order key),
+`effective_allow_api` / `effective_allow_offload` (bools persisted at
+submission — an orphaned queued goal keeps the submitting invocation's
+flag/policy intent; `mode_override` likewise), claim ownership:
+`claim_owner_pid`, `claim_owner_start_time`, `claim_heartbeat_at`
+(set at claim, heartbeat refreshed at each step boundary and at least
+every 30 s, cleared on pause/block/terminal).
 
 State transitions: queued → planning → running ⇄ paused/blocked →
 verified | failed | stopped; queued/paused/blocked → stopped directly.
+**Stale-claim reclaim**: on a claim attempt, a `planning`/`running` goal
+whose claim owner is dead (pid gone or `claim_owner_start_time` mismatch)
+or whose `claim_heartbeat_at` is older than 120 s transitions to
+`blocked` with `blocked_reason = interrupted`, audited
+(`goal.interrupted`), and the claim proceeds; the operator revives or
+abandons it via `teli resume` (retry/replan/abandon — the force-release
+path). Pause semantics: `pause` on `queued` sets `pause_requested`,
+honoured at claim (the goal starts paused, `pause_reason = operator`,
+before its first step); `pause` on `paused` is a no-op (exit 0);
+`pause` on `blocked` is exit 2 (resolve via resume).
 Terminal states are final. `paused` (approval queued, or operator pause
 via `teli pause`) and `blocked`/`queued` are exited via `teli resume`
 (or FIFO queue pickup by the next `run`/`resume`), which reconstructs
@@ -156,7 +213,7 @@ Exactly one goal holds the single-active claim at a time (plan.md).
 ## Action (JSONL audit + SQL `actions`) — FR-023 gate
 
 Typed proposal from the control model: `id`, `work_unit_id`, `kind`
-(`shell|file_edit|file_read|network|system`), `payload` (command / path +
+(`shell|file_edit|file_read|network|system|policy_revise`), `payload` (command / path +
 diff / URL), `classification`
 (`routine|destructive|irreversible|outward`, set by deterministic
 classifier, never by model), `approval` (`not_required|approved|denied|
@@ -187,7 +244,12 @@ from audit, goals, work units.
 `action.approved`, `goal.verified`, `recovery.rollback`), `goal_id`,
 `work_unit_id`, `detail` (structured), `evidence[]` (artifact hashes),
 `outcome`, `prev_hash`, `hash` (sha256 of canonical record + prev_hash).
-Append-only; hash chain makes truncation/tampering detectable. Material
+Append-only; hash chain makes truncation/tampering detectable.
+**Torn tail**: on open, validate the last line (JSON + hash); a
+torn/partial last line is truncated under the audit flock, an audited
+recovery event (`audit.tail_truncated`) records it, and the chain
+continues from the last valid record. A corrupt non-tail line is a hard
+integrity error. Material
 events fsync before the action they describe proceeds. Appends from
 concurrent CLI invocations are serialised by an exclusive `flock` on
 `state/audit.lock`: read tail (`seq`, `prev_hash`) + append + fsync-if-
@@ -200,7 +262,8 @@ transitions, `action.classified` when classification ≠ routine,
 `action.approved`/`action.denied`/`action.queued`, `policy.*` revisions,
 `mode.changed`, `recovery.*` (point created/verified, promote, rollback,
 safe-mode), `gap.recorded`, `budget.override`, `goal.paused`,
-`goal.stopped`, `goal.resumed`. Routine action completions and progress events append
+`goal.stopped`, `goal.resumed`, `goal.interrupted`,
+`audit.tail_truncated`, backend daemon start/stop (`backend.daemon_*`). Routine action completions and progress events append
 without fsync.
 
 ## RecoveryPoint (SQL `recovery_points` + FS snapshot dir) — FR-011/017

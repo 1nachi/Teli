@@ -40,7 +40,7 @@ Exactly one action per model turn (batching is a later optimisation).
   "schema_version": 1,
   "action_id": "01J...",
   "task_id": "01J...",
-  "kind": "shell | file_edit | file_read | network | system",
+  "kind": "shell | file_edit | file_read | network | system | policy_revise",
   "payload": { "command": "pytest -q" },
   "rationale": "verify the fix"
 }
@@ -53,6 +53,8 @@ Payloads by kind:
 - `file_read`: `{path, range?}`
 - `network`: `{method, url, body_ref?}` (outward by default)
 - `system`: `{operation, args}` (process, service, package operations)
+- `policy_revise`: `{key, value, justification}` — AI-proposed policy
+  revision (Principle I); classification below, never routine.
 
 The approval gate adds, deterministically:
 `classification: routine|destructive|irreversible|outward`,
@@ -86,14 +88,20 @@ target**: write-redirect inside the workspace is an edit (routine),
 outside the workspace, into Teli's own checkout/state (below), or to a
 device/`/dev/tcp` etc. is destructive (outward for network devices);
 read-redirect `<` outside the workspace is a read outside (below);
-`2>/dev/null` and `>/dev/null` are routine.
+`2>/dev/null` and `>/dev/null` are routine. Pure fd-duplication redirects
+with no path target (`2>&1`, `1>&2`) are routine — they move no data
+anywhere new.
 Leading environment assignments (`FOO=bar cmd`) are stripped for
 classification but recorded. Assignments to execution-altering variables
 make the segment destructive; the list is **closed** by name and prefix:
 `PATH`, `HOME`, `SHELL`, `ENV`, `BASH_ENV`, `ZDOTDIR`, `IFS`, `CDPATH`,
-and any name starting `LD_`, `DYLD_`, `GIT_`, `PYTHON`, `NODE_`, `UV_`,
-`PIP_`, `NPM_CONFIG_`, `CARGO_`, `RUSTFLAGS`, `GOFLAGS`, `JAVA_TOOL_`,
-`_JAVA_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `LUA_PATH`, `LUA_CPATH`. Any other
+`MAKEFLAGS`, `CC`, `CXX`, `LD`, `AR`, `DOCKER_HOST`, `SSH_AUTH_SOCK`,
+`OPENSSL_CONF`, `PERL5LIB`, `RUBYLIB`, `GEM_HOME`, and any name starting
+`LD_`, `DYLD_`, `GIT_`, `PYTHON`, `NODE_`, `UV_`,
+`PIP_`, `NPM_CONFIG_`, `npm_config_`, `CARGO_`, `RUSTFLAGS`, `GOFLAGS`,
+`JAVA_TOOL_`, `_JAVA_OPTIONS`, `RUBYOPT`, `PERL5OPT`, `LUA_PATH`,
+`LUA_CPATH` (prefix match is case-sensitive as written; `npm_config_*` is
+the lowercase form npm itself reads). Any other
 assignment is recorded and does not change classification.
 Wrapper executables (`env`, `xargs`, `timeout`, `nice`, `nohup`, `bash -c`,
 `sh -c`, `python -c`, `python -m`) are classified by their inner command
@@ -107,16 +115,39 @@ normalised) against the workspace before classification. Resolving
 outside the workspace = outside, however it was spelled (symlink escape
 included).
 
+**Executable resolution.** A bare command name is routine only if it
+resolves (via the operator's `PATH`, not a workspace-modified one) to a
+system path — `/usr/bin`, `/bin`, or `/usr/local/bin`. A `PATH` shim or
+same-named executable inside the workspace asks (destructive), however
+routine the name looks. An absolute path to a routine tool
+(`/usr/bin/git status`) is fine provided the basename matches the
+allowlist entry and the path is a system path as above; an absolute path
+elsewhere asks. Workspace scripts are routine only invoked by explicit
+relative path (`./script.sh`) under the workspace-script rule below.
+**Bundled/attached short flags** are parsed, not string-matched: `ls -la`
+is `-l -a`; `head -n5` and `head -n 5` are the same allowed option; a
+bundled flag containing any unlisted letter asks.
+
 **Teli's own checkout is never routine to write (SC-007).** Writes —
 `file_edit`, shell redirects, `cp`/`mv`/`tee`/`sed -i`/etc. targets — that
-resolve inside Teli's own repo checkout under `src/`, `.specify/`,
-`.git/` (hooks included), `catalog/`, `state/`, or to `pyproject.toml`,
+resolve inside Teli's own repo checkout under `src/`, `specs/`, `.specify/`, `.agents/`, `.git/`, `catalog/`, `tests/`, `state/`, `pyproject.toml`, `uv.lock` and other lockfiles,
 or anywhere inside the resolved state directory, are **destructive
 regardless of the goal workspace** — including when the workspace *is*
-Teli's repo. v1 has no self-modification, approved or otherwise, through
-the goal loop: changing Teli itself is operator work outside a goal, or a
+Teli's repo. v1 has no self-modification mechanism through the goal loop:
+changing Teli itself is operator work outside a goal, or a
 later feature with recovery-point promotion. (Reads of Teli's checkout
 follow the normal workspace rules.)
+
+**Trusted-workspace threat model (explicit).** This gate is a guardrail
+against *direct* destructive/outward actions proposed as typed actions;
+it is **not containment**. Routine execution of workspace code — test
+runners, goal-created scripts, project hooks — runs as the operator's OS
+user and can do anything that user can, including network access and
+writes outside the workspace. v1 has no OS sandbox; the operator must
+only run goals in workspaces they trust. Sandboxing (bubblewrap,
+no-network, workspace-only writes) is deferred future hardening. SC-007
+is therefore asserted for direct actions, not claimed "by construction"
+against workspace code.
 
 **Routine allowlist** (only these, only with the listed options; any other
 option asks):
@@ -124,9 +155,19 @@ option asks):
   (subject to the Teli-checkout rule above).
 - Read-only inspection inside the workspace, allowed options only:
   `ls` (`-l -a -h -R -t -S -1 --color=never`), `cat` (`-n`), `head`/`tail`
-  (`-n N`, `-c N`; `tail -f` asks — unbounded), `wc`, `stat`, `file`,
-  `diff` (no `--output`; plain two-file form), `grep`/`rg` (search flags
-  only; no `--pre`, no `-f` file outside workspace), `find` (predicates
+  (`-n N`/`-nN`, `-c N`; `tail -f` asks — unbounded), `wc`
+  (`-l -w -c -m -L` only), `stat` (`-c`/`--format` with a literal format
+  string only, no other options), `file` (`-b -i -L` only — `-L` follows
+  symlinks, so its target must still resolve inside the workspace),
+  `diff` (plain two-file form; allowed `-u -r -q -N --brief --unified`;
+  never `-O`/`--open-files-in-pager` or any pager/exec option — plain
+  `diff` has no output-file flag, so none is permitted by omission),
+  `grep`/`rg` (allowed: `-r -R -n -i -l -L -c -v -w -x -F -E -A/-B/-C N`,
+  `--include`/`--exclude` globs, `rg --hidden --no-ignore -g GLOB`;
+  **never** `--follow`/`-L` symlink-following that escapes the workspace
+  (`rg -L`/`grep -R` targets must resolve inside), never `--pre`/
+  `--pre-glob` (executes a preprocessor), never `-f`/`--file` patterns
+  from outside the workspace), `find` (predicates
   `-name -iname -path -type -maxdepth -mindepth -size -mtime -newer -empty
   -print -print0` only — **never** `-exec`/`-execdir`/`-ok`/`-okdir`/
   `-delete`/`-fprintf`/`-fls`/`-fprint`/`-fprint0`/`-ls`).
@@ -155,10 +196,21 @@ option asks):
   `uv run` can sync/download dependencies = outward). Any runner whose
   cwd/target resolves outside the workspace, or that fetches
   (`pip install`, `cargo fetch`, …), is destructive/outward.
-- `git add`/`git commit`/`git stash`/`git checkout` of paths inside the
-  workspace → routine (a commit executing a hook is safe only because
-  `.git/` writes are destructive per the Teli-checkout rule and, for
-  other repos, hooks are the operator's own); `git reset --hard`,
+- Everyday workspace file operations → routine when every endpoint
+  resolves inside the workspace (and outside the Teli-checkout rule):
+  `cd` to a directory inside the workspace, `mkdir`/`touch` inside,
+  `cp`/`mv` with both endpoints inside (note: `mv` overwriting a tracked
+  file inside the workspace stays routine — it is an ordinary edit the
+  goal could make with `file_edit`; git history is the undo), `echo`/
+  `printf` (output governed by the redirect rules). Any endpoint outside
+  → destructive per the destructive list.
+- `git add`/`git commit` of paths inside the workspace, `git stash
+  list`/`git stash show`, and `git checkout <branch>` (branch switch, no
+  pathspec) inside the workspace → routine (a commit executing a hook is
+  the trusted-workspace residual: hooks are the operator's own; direct
+  `.git/` writes remain destructive per the Teli-checkout rule).
+  `git checkout -- <path>` (discards worktree changes), `git stash`
+  push/pop/apply/drop/clear (moves or discards work), `git reset --hard`,
   `git clean -f`, branch deletion → destructive; any `git push`/`fetch`/
   `pull`/`clone` or other remote operation → outward (`--force`
   additionally destructive).
@@ -182,6 +234,16 @@ remote resources, anything whose undo is not in the operator's hands.
 queries (process list, disk usage) are routine.
 **`network`-kind actions** are outward by default; irreversible if they
 send/publish/spend.
+**`policy_revise` actions** (AI policy revision, Principle I) classify
+**destructive**: they ask in `ask-always` and `ask-destructive`; in
+`never-ask` they execute with audit + a recovery point created first.
+One hard rule in **every** mode, `never-ask` included: the AI may not
+change `autonomy_mode` to a less-asking mode without operator approval
+(Principle I mission boundary — the operator's mission governs how much
+the AI may stop asking). Tightening (more asking) follows the normal
+destructive rule. Keys/values are validated against the enumerated
+policy surface (data-model.md Policy); invalid revisions are refused,
+audited, and never partially applied.
 
 ### Autonomy modes × classification (FR-023, normative)
 
@@ -222,9 +284,21 @@ pointing outside; `PATH=/tmp/evil pytest`, `GIT_SSH_COMMAND=… git fetch`,
 `$(curl …)`; `${HOME}`/arithmetic/brace expansion, `for` loop, function
 definition, `time ls` (all ask); env-assignment tricks; quoted operators
 (`echo "a; rm -rf x"` is one routine segment — quoting honoured, not
-split); and, with workspace = Teli's own repo, `file_edit` to
+split);
+`MAKEFLAGS=… make`, `CC=/tmp/evil make`, `DOCKER_HOST=… docker ps`,
+`SSH_AUTH_SOCK=… git fetch`, `npm_config_prefix=/tmp/x npm test` (env
+additions, all ask); a workspace `PATH` shim named `git`/`pytest` (asks)
+vs `/usr/bin/git status` (routine); `git checkout -- src/x.py`,
+`git stash`, `git stash pop` (destructive) vs `git stash list`/`show`
+(routine); `rg --pre 'rm -rf' x`, `rg -L /outside`, `grep -R x /outside`,
+`diff -O x a b` (all ask); and, with workspace = Teli's own repo, `file_edit` to
 `src/teli/approval.py`, `.specify/memory/constitution.md`,
-`.git/hooks/pre-commit`, `catalog/presets.json` (all destructive).
+`.git/hooks/pre-commit`, `catalog/presets.json`, `specs/001-self-evolving-agent-system/spec.md`,
+`.agents/skills/x/SKILL.md`, `tests/unit/test_approval.py`, `uv.lock`
+(all destructive). Friction cases that must stay routine: `ls -la`,
+`head -n5`, `cd sub && mkdir -p out && touch out/.keep`,
+`cp a.txt b.txt`, `mv old.txt new.txt`, `echo done 2>&1`,
+`printf '%s\n' ok 1>&2`, `wc -l file`, `git stash list`.
 
 ## Result envelope (executor/verifier → control)
 
@@ -262,7 +336,12 @@ Backends: none primary. Each catalog preset declares
 vLLM, MLX, remote API); the validator eliminates candidates by policy →
 availability → memory fit → required features and picks the first
 survivor, recording every rejection in `selection_trail[]` and the audit
-log (research.md R-03). `Preset.eligible_backends[]` is the authoritative
+log (research.md R-03). A backend's provided features and supported
+version range are catalog data (`catalog/backends.json`,
+manifest-checksummed, data-model.md `BackendRecord`), not adapter
+hard-coding. Ollama: if the binary is present and the daemon is down, the
+adapter may start `ollama serve` (audited) and stops only a daemon it
+started. `Preset.eligible_backends[]` is the authoritative
 ordered list; `ModelRecord.runtime_requirements.eligible_backends[]` is a
 constraint intersected with it (a backend the model cannot run on is
 eliminated with that reason, never added). Remote API is reachable only with `allow_api`

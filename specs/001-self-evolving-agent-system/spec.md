@@ -285,8 +285,12 @@ pre-promotion injections leave the live system unchanged, and post-promotion inj
 restore known-good/safe-limited within 5 minutes at a rate of ≥95% for any sample size
 n≥10 (failures allowed = floor(0.05·n); rounding in the operator's favour is not
 permitted — at n=10 that is 10/10, at n=20 at most 1 failure). SC-006 remains not-applicable in v1
-(no promoted improvements); SC-007 holds by construction (no self-modification) and is asserted
-in tests.
+(no promoted improvements); SC-007 is asserted in tests in its v1 form: no
+self-modification mechanism exists and direct writes to Teli's own checkout are
+destructive-classified — but under the trusted-workspace model (plan.md, contracts/
+task-result.md) that is a guardrail, not containment: routine execution of trusted
+workspace code is not sandboxed in v1, so SC-007 is not claimed "by construction"
+against code the operator's workspace itself runs.
 
 ## Assumptions
 

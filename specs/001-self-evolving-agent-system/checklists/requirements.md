@@ -1,6 +1,6 @@
 # Specification Quality Checklist: Self-Evolving Computer-Use Agent System
 
-**Purpose**: Validate specification completeness and quality before proceeding to planning (revisited after clarify/plan/tasks/analyze, 2026-12-27)
+**Purpose**: Validate specification completeness and quality before proceeding to planning (revisited after clarify/plan/tasks/analyze and remediation cycle 1, 2026-12-27)
 **Created**: 2026-12-25
 **Feature**: [spec.md](../spec.md)
 
@@ -34,4 +34,4 @@
 - Validation pass 1: all items pass.
 - The spec intentionally abstracts implementation-level details from `old-project/SPECIFICATION.md` (specific models, commands, file paths, JSON schemas, runtimes) into capability- and outcome-based requirements aligned with the project constitution.
 - No [NEEDS CLARIFICATION] markers were required; reasonable defaults were recorded in Assumptions.
-- Clarify, plan, tasks, and analyze completed 2026-12-27; analyze findings remediated in docs (classifier rules, resume path, deterministic backend selection, shadow-evaluation admission, documented constitution deviations). Spec is ready for `/speckit.implement`.
+- Clarify, plan, tasks, and analyze completed 2026-12-27; analyze findings remediated in docs across rounds 1–2 and remediation cycle 1 (classifier rules, resume/queue/pause lifecycle, deterministic backend selection, shadow-evaluation admission, trusted-workspace threat model with SC-007 in guardrail form, stale-claim reclaim, bootstrap/rollback/policy interlocks, documented constitution deviations). Spec is ready for `/speckit.implement`.

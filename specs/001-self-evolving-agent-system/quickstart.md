@@ -104,9 +104,13 @@ recovery point is listed but refused.
 ```bash
 teli run "<a long-running goal>" --cwd /tmp/demo &
 teli status
-teli pause            # goal pauses at next step boundary; then:
+teli pause            # goal pauses at next step boundary; wait for it:
+until teli status --json | grep -q '"paused"'; do sleep 1; done
+teli status           # confirm state: paused (pause_reason = operator)
 teli resume <id-from-status> &
+until teli status --json | grep -q '"running"'; do sleep 1; done
 teli stop
+until teli status --json | grep -q '"stopped"'; do sleep 1; done
 teli audit --goal <id-from-status>
 ```
 
