@@ -139,6 +139,23 @@ not a wrapper here — it asks outright, background rule above); `python -c`/`-m
 with arbitrary code is destructive unless the module is on the routine
 allowlist (`pytest` via the test-runner rule below). `env` with any
 execution-altering assignment (above) is destructive.
+**Credential assignment in any form is destructive (cycle 4)**: an
+assignment to a credential-pattern name (`*_KEY`, `*_TOKEN`,
+`*_SECRET`) **or to the exact custom name in
+`Policy.api_credential_env`** (even when that name matches no
+pattern, e.g. `MY_CRED`) asks wherever it appears — leading
+assignment (`FOO_TOKEN=x ls`), `env` command form (`env FOO_TOKEN=x
+ls`, `env MY_CRED=x ls`), shell builtin forms (`export FOO_KEY=x`,
+`declare`/`local`/`typeset`/`readonly FOO_SECRET=x`, with or without
+a following command), after any compound operator (`ls && FOO_TOKEN=x
+cat x`, subshell and command-substitution segments included), and
+inside any wrapper's inner command. `env` itself is classified by
+its inner command only in the exact form `env [-i] [NAME=value …]
+<command>` with every assignment checked by the env rules above; any
+other `env` option (`-u`, `--unset`, `-S`, …) asks. Reading a
+credential name back (`$FOO_TOKEN`, `${MY_CRED}`) already asks under
+the expansion rule; `printenv <credential-name>` and bare `env`/
+`export -p` (environment dump) ask.
 
 **Paths.** Every path argument is resolved (symlinks followed, `..`
 normalised) against the workspace before classification. Resolving
@@ -150,7 +167,8 @@ executor runs shell actions with a **pinned PATH** and cwd = workspace:
 `<workspace>/.venv/bin:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin`
 (environment otherwise inherited, with `PATH` overridden and
 **credential variables scrubbed**: the variable named by
-`Policy.api_credential_env` and every variable whose name matches
+`Policy.api_credential_env` (whatever custom name policy holds) and
+every variable whose name matches
 `*_KEY`, `*_TOKEN`, or `*_SECRET` are **removed** from the action
 environment before execution — the API adapter reads its credential
 from the control process's own environment and never passes it to a
@@ -498,7 +516,12 @@ names **absent** (executor test), and `FOO_TOKEN=x ls` asks;
 `pytest --junitxml=/tmp/junit.xml` asks; executor reaping: a shell
 action spawning a child (`sh -c 'sleep 100' ` via a workspace script)
 leaves no surviving process after action end, timeout, stop, or claim
-loss.
+loss. Cycle-4 credential cases: `env FOO_TOKEN=x ls`,
+`env MY_CRED=x ls` (with `Policy.api_credential_env = MY_CRED`),
+`export FOO_KEY=x; ls`, `declare FOO_SECRET=x`, `readonly MY_CRED=x`,
+`ls && FOO_TOKEN=x cat x`, `env -u FOO_TOKEN ls`, `printenv
+TELI_API_KEY`, bare `env` (all ask) vs `env -i ls`, `env FOO=bar ls`
+(routine, inner command classified).
 
 ## Result envelope (executor/verifier → control)
 
@@ -525,10 +548,16 @@ content-addressed and immutable.
 ## Serving adapter contract (control → backend)
 
 ```text
-start(model_record, context_tokens) -> handle     # acquires model lock
+start(model_record, context_tokens, lock_token) -> handle
+                                                  # load under caller's model lock
 chat(handle, messages, tools) -> response         # structured output
-stop(handle)                                      # unload, wait VRAM free
+stop(handle)                                      # unload model, wait VRAM free;
+                                                  # daemon left running (llama.cpp
+                                                  # server child stops = unload)
 metrics(handle) -> {load_seconds, peak_vram_mib, tokens_per_second}
+switch(old_handle, candidate_record, candidate_backend, context_tokens, lock_token)
+                                                  # stop(old) -> registry resident:null
+                                                  # -> start(candidate); lock never released
 ```
 
 Backends: none primary. Each catalog preset declares
@@ -541,7 +570,14 @@ fallback switches models in the executable order of plan.md (acquire →
 recovery point → unload current → load candidate → shadow → reload old
 on failure → generation swap), with the model lock held by the control
 process across the whole switch and never released between unload and
-load. A backend's provided features, supported
+load. **Adapter switch operation (cycle 4)**: `start` and `stop` are
+distinct operations under the caller's lock token — adapters never
+acquire or release the model lock themselves; `switch` is exactly
+stop-old → registry `resident: null` → start-candidate → registry
+`resident: candidate`, same lock owner throughout, and a same-preset
+backend retry (infra failure, plan.md) is the same switch with the
+candidate model on its next surviving backend. Interruption during
+any switch phase follows plan.md's routing interruption table. A backend's provided features, supported
 version range, and daemon kind are catalog data (`catalog/backends.json`,
 manifest-checksummed, data-model.md `BackendRecord.id`/`BackendRecord.daemon`),
 not adapter hard-coding. **Daemon semantics**: `start()` ensures the

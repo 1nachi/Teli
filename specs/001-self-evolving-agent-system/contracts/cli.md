@@ -29,7 +29,9 @@ snake_case string from the closed set `usage`, `not_bootstrapped`,
 `safe_limited`, `safe_mode`, `interlock`, `maintenance_timeout`,
 `invalid_preset`, `preset_ineligible`, `unknown_goal`,
 `invalid_policy`, `recovery_point_failed`, `daemon_external`,
-`goal_active`, `integrity_failure`, `hard_failure`; `message` is the
+`daemon_not_recorded`, `goal_active`, `invalid_state`,
+`no_recovery_point`, `rollback_failed`, `integrity_failure`,
+`hard_failure`; `message` is the
 human message (also printed to stderr in human mode); `details` is an
 object (never `null`, possibly empty) carrying structured context
 (e.g. `{goal_id}`, `{reasons[]}`, `{preset_id}`). Goal-outcome exits
@@ -43,16 +45,56 @@ when there is none; `daemon` is `null` only when unbootstrapped or no
 backend is configured, otherwise the daemon object below with `pid:
 null` when unreachable or external-unknown; `last_doctor` is `null`
 before the first doctor run; `orphan_outcome` is `null` when no orphan
-was executed. **Daemon object** (identical shape in `bootstrap`,
+was executed; bootstrap `shadow_evaluation` is `null` exactly when no
+shadow attempt ran (safe-limited exhaustion before any candidate
+reached shadow, or validation-only failure) and otherwise the last
+attempt's object; `autonomy_mode` in `status` is `null` exactly when
+no policy file exists yet (pre-bootstrap with no `state/policy.json`)
+or the policy file is corrupt (doctor names the corruption);
+`daemon.endpoint`/`daemon.reachable` are `null` per the per-backend
+rules in data-model.md DaemonRecord (`api` reachable is never probed
+by status/doctor). **Daemon object** (identical shape in `bootstrap`,
 `status`, and `doctor` output): `{backend_id, endpoint, reachable,
 startable, started_by, pid}` where `started_by` is `teli` (recorded in
 this state dir's `daemon.json` map under `"<backend_id>@<endpoint>"`),
 `external` (reachable, no record here — operator- or other-state-dir-
-started, never stopped by Teli), or `null` (unreachable); `startable`
+started, never stopped by Teli), or `null` (unreachable, or a backend
+with no daemon ownership); `startable`
 is true exactly when down-but-startable (data-model.md availability).
+Endpoint provenance/normalisation and the values for `api` (endpoint
+from policy, `reachable: null`, `startable: false`, `started_by:
+null`, `pid: null`), `stub` and `llama.cpp` (adapter-managed/
+in-process: `endpoint: null`, `pid: null`, `started_by: null`) are
+normative in data-model.md DaemonRecord. A stale daemon record is
+reported by read-only commands as unreachable and cleared only by a
+write-capable command.
 **Write-capable vs read-only** commands are the closed enumeration in
 data-model.md AuditEvent (doctor is write-capable; status/audit/policy
 show/mode show/rollback --list/resume-list are read-only).
+**Per-command JSON outcome vs error (cycle 4, normative)** — with
+`--json`, exactly one of the command's outcome object or the error
+object above is emitted, per this table (`error.code` values are the
+closed set; refusal → code mapping is exhaustive):
+
+| Command | Outcome object exits | Error object exits → `error.code` |
+|---|---|---|
+| `bootstrap` | 0 ready, 3 safe-limited (bootstrap object; `shadow_evaluation` null iff no shadow attempt ran) | 2 → `invalid_preset` (explicit preset invalid/tier mismatch), `interlock` (active/queued goals), `maintenance_timeout`; 1 → `hard_failure` (explicit-preset acquire/shadow failure, re-bootstrap exhaustion with `details.previous_retained: true`, snapshot failure `recovery_point_failed`) |
+| `run` | 0/1/4/5/6 goal outcome object | 2 → `not_bootstrapped`, `preset_ineligible` (allow-flags), `usage` (invalid mode/cwd), `maintenance_timeout` (insertion wait; no goal persisted — or claim wait with `details.goal_id`, goal remains `queued`); 3 → `safe_limited` / `safe_mode` (incl. missing/corrupt readiness record, reason in `details.reasons[]`) |
+| `resume <id>` | 0/1/4/5/6 goal outcome object (+ `resumed_from_status`, `orphan_outcome`) | 2 → `unknown_goal`, `invalid_state` (terminal/not resumable), `not_bootstrapped`, `maintenance_timeout`; 3 → `safe_limited` / `safe_mode` |
+| `resume` (list) | 0 list object | 2 → `not_bootstrapped` |
+| `status` | 0 status object (incl. unbootstrapped/safe-limited/safe-mode; `autonomy_mode: null` pre-policy) | 2 → `unknown_goal` (`--goal`), `usage` (unreadable state dir) |
+| `audit` | 0 JSONL events (+ final torn-tail line if any) | 2 → `not_bootstrapped`, `unknown_goal` |
+| `pause` | 0 pause object | 2 → `unknown_goal`, `invalid_state` (blocked/terminal/no active goal), `maintenance_timeout` (flag not set, no SIGTERM), `not_bootstrapped` |
+| `stop` | 0 stop object | 2 → `unknown_goal`, `invalid_state` (terminal/no active goal), `maintenance_timeout` (flag not set, no SIGTERM), `not_bootstrapped` |
+| `mode` show/set | 0 mode object | 2 → `usage` (invalid mode), `not_bootstrapped` (show, no policy), `maintenance_timeout`; 1 → `recovery_point_failed` |
+| `policy show` | 0 policy object | 2 → `not_bootstrapped` |
+| `policy set` | 0 set object (`recovery_point_id: null` only pre-bootstrap) | 2 → `invalid_policy` (unknown key/bounds/cross-field/missing `--justification` on a budget raise), `maintenance_timeout`; 1 → `recovery_point_failed` |
+| `rollback --list` | 0 list object (`points: []` when none) | 2 → `not_bootstrapped` |
+| `rollback` | 0 rollback object | 2 → `no_recovery_point` (none considered verified), `invalid_state` (unknown/unverified `--to`, dirty tree, schema downgrade), `interlock` (active/queued goals), `maintenance_timeout`, `not_bootstrapped`; 1 → `rollback_failed` |
+| `doctor` plain | 0 healthy / 1 integrity problems — doctor object in both cases (`healthy` distinguishes), never the error object | 2 → `not_bootstrapped`, `maintenance_timeout` (nothing written) |
+| `doctor --safe` | 0 doctor object (safe mode applied; `healthy` honest) | 2 → `not_bootstrapped`, `maintenance_timeout` |
+| `doctor --clear-safe` | 0 cleared/no-op, 1 integrity problems remain — doctor object both cases | 2 → `not_bootstrapped`, `maintenance_timeout` (safe mode untouched) |
+| `doctor --stop-daemon` | 0 doctor object (daemon stopped) | 2 → `goal_active`, `daemon_external`, `daemon_not_recorded`, `maintenance_timeout`, `not_bootstrapped` |
 
 ## Exit codes (normative)
 
@@ -83,7 +125,7 @@ instead of 2):
 |---|---|
 | `bootstrap` | proceeds (creates state; adopts a pre-bootstrap `state/policy.json` into the first generation on success and removes it — data-model.md Policy) |
 | `status` | exit 0, reports effective `readiness: unbootstrapped` (or `safe-limited` if that record exists), creates nothing |
-| `policy set KEY VALUE` / `mode MODE` (set) | creates state dir + `state/policy.json` with fixed defaults, applies the set, recovery point deferred to bootstrap's S0 (stated in output), exit 0 |
+| `policy set KEY VALUE` / `mode MODE` (set) | creates state dir + `state/policy.json` with fixed defaults, applies the set, recovery point deferred to bootstrap's first point (stated in output), exit 0 |
 | `policy show` / `mode` (show) | exit 0 showing the policy if `state/policy.json` exists (created as above), else exit 2 `not bootstrapped` |
 | `run`, `resume`, `pause`, `stop`, `audit`, `rollback` (incl. `--list`), `doctor` | exit 2, `not bootstrapped: run teli bootstrap first` (in safe-limited: `run`/`resume` exit 3, `audit`/`doctor`/`rollback` work; **a refused `run` persists no goal**) |
 
@@ -96,8 +138,9 @@ ownership recorded — data-model.md DaemonRecord; a Teli-started daemon is
 left running), acquire/verify model, run the shadow-evaluation probe set
 (plan.md Bootstrap step 4 — bounded, versioned, deterministic-decoding
 admission gate), write config+policy into a new generation, swap
-`current`, then take the recovery-point snapshot (`S0` first bootstrap
-only; re-bootstrap takes the next `S<n>`).
+`current`, then take the recovery-point snapshot (id by the monotonic
+allocator scan outside the restored DB — `S0` only when no point
+trace exists anywhere, ids never reused; data-model.md RecoveryPoint).
 - **Maintenance lock + interlock**: bootstrap holds the maintenance lock
   exclusively for the whole run and checks goals **inside** it (plan.md).
   While a goal is active (`planning`/`running`) it refuses — exit 2,
@@ -180,7 +223,12 @@ blocking step.
   `--allow-offload` against a preset that does not declare them
   eligible (exit 2), invalid `--mode`/`--cwd` (exit 2) all refuse with
   **no goal persisted**, nothing queued, nothing to resume. A goal is
-  persisted only once it is accepted (then it may queue). If readiness
+  persisted only once it is accepted (then it may queue). Eligibility
+  checks and Goal insertion are atomic under one shared maintenance
+  hold (plan.md writer matrix), so no concurrent swap can change the
+  configuration between check and insertion; a missing/corrupt
+  readiness record beside a config refuses exit 3 `safe_limited`
+  with the reason named, no goal persisted. If readiness
   drops to safe-mode/safe-limited while a goal sits queued, the claim
   check refuses to claim it (invocation exits 3; the goal remains
   `queued` — it was accepted when submitted).
@@ -237,7 +285,9 @@ contracted daemon object — a down-but-startable daemon is reported as
 such, an external daemon as `started_by: external`, never started by
 `status`), active/queued/paused/blocked goals, autonomy mode, last
 recovery point, open gap count, last doctor check. With no active
-goal, claim heartbeat is reported not-applicable. With `--goal`, that
+goal, claim heartbeat is reported not-applicable. `autonomy_mode`
+is `null` when no policy file exists yet or it is corrupt (never a
+guessed default). With `--goal`, that
 goal's work units, evidence references, and consumed counters.
 Read-only (never truncates a torn audit tail, never removes a stale
 pidfile); never requires or starts a model/daemon.
@@ -279,8 +329,11 @@ honoured at claim (starts paused before its first step), exit 0;
 `teli resume`); terminal → exit 2.
 - `--json` fields: `{schema_version, goal_id, status, pause_requested}`.
 - Exit 0 pause requested/recorded/no-op · 2 no such/active goal, state
-  does not accept pause, maintenance-lock wait timeout (flag not set),
-  or not bootstrapped. Continue with `teli resume`.
+  does not accept pause, maintenance-lock wait timeout (flag not set,
+  no SIGTERM sent, retry — pause during a brief exclusive section is
+  not guaranteed on the first attempt, plan.md), or not bootstrapped.
+  A successful newly-set flag audits `goal.pause_requested`.
+  Continue with `teli resume`.
 
 ### `teli stop [--goal ID]`
 Stop active work safely: current action finishes or is killed per
@@ -290,9 +343,12 @@ Without `--goal`, stops the active goal; stopping a
 `queued`/`paused`/`blocked` goal marks it `stopped` directly.
 Cross-process: `stop`/`pause` run as their own invocations; they set
 `Goal.stop_requested`/`Goal.pause_requested` in SQLite (shared
-maintenance lock, re-resolve-per-write, 30 s bound — above) and, if the
-pidfile (below) names a verified live control process, send it SIGTERM
-as a latency optimisation only — the DB flag is the mechanism, the loop
+maintenance lock, re-resolve-per-write, 30 s bound — above), audit
+`goal.stop_requested`/`goal.pause_requested` on a successful
+newly-set flag, and **only after that flag write succeeds**, if the
+pidfile (below) names a verified live control process for that goal,
+send it SIGTERM as a latency optimisation only — a timed-out flag
+write (exit 2, flag not set, retry) sends no SIGTERM — the DB flag is the mechanism, the loop
 polls it between actions and before each model turn, and SIGTERM is
 handled by finishing/killing the current action's process group per
 budget rules, never by dying mid-write.
@@ -367,7 +423,7 @@ applies per the mid-goal timing table (data-model.md Policy; a goal's
 - Exit 0 shown/set · 2 invalid mode value, or show before any policy
   exists · 1 recovery-point failure (nothing changed).
 
-### `teli policy [show | set KEY VALUE]`
+### `teli policy [show | set KEY VALUE [--justification TEXT]]`
 Show the effective policy, or set one persisted policy key (FR-021/023).
 Settable keys are exactly the closed enumeration in data-model.md Policy
 (`autonomy_mode`, `allow_api`, `allow_offload`, `api_endpoint`,
@@ -380,7 +436,15 @@ their sources (`policy`/`preset` cap/`default`).
 Setting holds the exclusive maintenance lock (120 s wait bound, then
 exit 2 nothing changed), is audit-logged (`policy.revised`,
 actor=operator, old → new), and creates a recovery point first
-(acceptance result in `recovery.point_created` detail); the new policy
+(acceptance result in `recovery.point_created` detail; candidate
+acceptance is the side-effect-free `check_candidate_generation`,
+data-model.md — never plain doctor). **Budget-override grant**:
+raising any `budgets.*` value requires `--justification TEXT`
+(exit 2 `invalid_policy` without it) and emits `budget.override`
+after `policy.revised` (data-model.md Policy grant path); if
+recovery-point creation fails the set is refused, audited
+`policy.revision_refused` (`actor_kind: operator`) +
+`recovery.point_failed`, exit 1, nothing changed; the new policy
 is then installed as a **new copy-forward generation** by swap —
 acceptance checks run against the candidate generation before the
 swap, the live generation is never edited in place, and
@@ -436,12 +500,19 @@ rewritten `ready`, safe mode cleared, `recovery.rollback` +
 compensation (restore HEAD / swap back / restore readiness files) if
 a later step fails. Unverified points are listed but refused (exit 2).
 - `--json` fields: list — `{schema_version, points[{id, created_at,
-  reason, git_tag, verified}]}`; rollback — `{schema_version,
-  to_point_id, reconciled_goal_ids[], goals_after_point[]}`.
+  reason, git_tag, verified}]}` (`verified` = considered verified,
+  data-model.md reconciliation; the list is the union of DB rows,
+  snapshot dirs, git tags, and audit point events, so points created
+  after a rollback target remain listed; `points: []` when none);
+  rollback — `{schema_version, to_point_id, reconciled_goal_ids[],
+  goals_after_point[]}`.
 - Exit 0 listed/rolled back · 2 dirty tree, unverified/unknown point,
-  active/queued-goal interlock, schema downgrade, or not bootstrapped ·
-  1 rollback failure (state left at the pre-rollback point, audited;
-  safe mode entered if integrity is in doubt).
+  no considered-verified point (`error.code = no_recovery_point`;
+  `--list` still exits 0 with `points: []`), active/queued-goal
+  interlock, schema downgrade, or not bootstrapped · 1 rollback
+  failure (state left at the pre-rollback point, audited
+  `recovery.rollback_failed`; safe mode entered if integrity is in
+  doubt).
 
 ### `teli doctor [--safe | --clear-safe | --stop-daemon]`
 Deterministic health checks, each classified **integrity** or
@@ -460,7 +531,17 @@ records `state/doctor-last.json`, and audits `doctor.checked`. Works
 in safe-limited and safe mode; this is the recovery core's front door.
 Safe mode is entered only on an integrity failure (or `--safe`), never
 on an advisory and never on a stale claim alone (reclaim first, then
-integrity decides).
+integrity decides). **Lock protocol (cycle 4)**: plain `doctor`
+holds maintenance **shared** for its checks (120 s wait; timeout
+exit 2 `maintenance_timeout`, nothing written), releasing and
+re-acquiring **exclusive** (recheck first) only to enter safe mode
+on an integrity failure; `--safe`, `--clear-safe`, and
+`--stop-daemon` each hold maintenance **exclusive** for their whole
+run (120 s wait; timeout exit 2, safe mode/daemon untouched).
+Ordering maintenance → daemon → audit throughout (data-model.md
+DoctorRecord). In safe-limited with no config, doctor checks catalog/
+audit/readiness/snapshots only; absent config/DB is expected, not
+integrity, and the daemon object is `null`.
 - `--safe`: operator-entered safe mode (audited
   `recovery.safe_mode_entered`, `entered_by: operator`).
 - `--clear-safe`: exit safe mode, only if no integrity problems remain
@@ -480,10 +561,12 @@ integrity decides).
   (`problems` = integrity entries only, `advisories` = advisory
   entries only, `daemon` = the contracted daemon object or `null`).
 - Exit 0 healthy (advisories permitted) / safe-mode change applied /
-  daemon stopped · 1 integrity problems found (each named with remedy)
-  · 2 not bootstrapped, `--stop-daemon` with no recorded Teli-started
-  daemon for the current backend@endpoint, external daemon, or a goal
-  active in this state dir.
+  daemon stopped · 1 integrity problems found (each named with remedy;
+  doctor object, not the error object) · 2 not bootstrapped,
+  maintenance-lock timeout, `--stop-daemon` with no recorded
+  Teli-started daemon for the current backend@endpoint
+  (`daemon_not_recorded`), external daemon (`daemon_external`), or a
+  goal active in this state dir (`goal_active`).
 
 ## Guarantees
 

@@ -65,9 +65,11 @@ recorded in `daemon.json` under `"<backend>@<endpoint>"`) and leaves it
 running; shadow-evaluation probe set passes; `state/readiness.json`
 records `ready` with the preset; status shows effective readiness
 `ready` plus the persisted record, active model, autonomy mode
-`ask-destructive`, recovery point `S0`, daemon ownership. Wall time
+`ask-destructive`, recovery point `S0` (first allocated id in a fresh
+state dir), daemon ownership. Wall time
 ≤ 2 min with cached model. Re-running `bootstrap` in the same state
-dir creates `S1` (never recreates `S0`); a failed/exhausted
+dir creates `S1` (ids are allocated by scanning DB + snapshots + git
+tags + audit and are never reused, even after a rollback); a failed/exhausted
 re-bootstrap leaves the previous ready configuration and readiness
 intact and exits 1 saying so (never a downgrade to safe-limited).
 
@@ -85,7 +87,7 @@ uv run teli run "anything" --state-dir "$S"; echo "exit=$?"  # expect 2, no goal
 
 # 2b. Pre-bootstrap policy: created at state/policy.json, adopted by bootstrap.
 S=$(mktemp -d)
-uv run teli policy set allow_api true --state-dir "$S"   # recovery point deferred to S0
+uv run teli policy set allow_api true --state-dir "$S"   # recovery point deferred to the first bootstrap point
 uv run teli bootstrap --state-dir "$S" --offline
 uv run teli policy show --state-dir "$S"   # allow_api true; state/policy.json now removed (adopted)
 
@@ -153,37 +155,55 @@ stop with 6 — distinct from approval pause (4).
 
 ## Scenario 5 — Recovery drill (US3, SC-003/SC-004)
 
-Testable steps, each with an expected result:
+Testable steps, each with an expected result and its side effects:
 
 ```bash
 S=$(mktemp -d); uv run teli bootstrap --state-dir "$S" --offline
-# 1. Create a second recovery point via a policy change:
+# 1. Create a second recovery point via a policy change. The point
+#    snapshots the PRE-change state, so S1 holds the default
+#    max_steps_per_goal=100 while the live policy becomes 90:
 uv run teli policy set budgets.max_steps_per_goal 90 --state-dir "$S"
 uv run teli rollback --list --state-dir "$S"        # expect S0 and S1, both verified
+uv run teli policy show --state-dir "$S"            # expect max_steps_per_goal 90 (live)
 # 2. Corrupt the S1 snapshot (simulated bad state):
 python3 - <<EOF
 import pathlib
-p = next(pathlib.Path("$S/snapshots/S1").glob("policy.json"))
+p = pathlib.Path("$S/snapshots/S1/policy.json")
 p.write_text(p.read_text() + " ")
 EOF
 uv run teli doctor --state-dir "$S"; echo "exit=$?" # expect 1, names S1 hash mismatch
-uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"  # expect 2, unverified refused
-# 3. Roll back to the verified point:
+uv run teli status --state-dir "$S"                 # expect effective readiness safe-mode
+                                                    # (doctor integrity failure entered it;
+                                                    #  readiness record itself still ready)
+uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"  # expect 2, unverified refused,
+                                                    # nothing changed, still safe-mode
+# 3. Roll back to the verified point (works in safe mode):
 uv run teli rollback --to S0 --state-dir "$S"; echo "exit=$?"  # expect 0
-uv run teli status --state-dir "$S"                 # expect ready, max_steps back to default
+uv run teli status --state-dir "$S"                 # expect ready, safe mode cleared
+uv run teli policy show --state-dir "$S"            # expect max_steps back to default 100
+uv run teli rollback --list --state-dir "$S"        # S0 verified; S1 still listed, unverified
+                                                    # (union listing — ids are never reused)
 uv run teli audit --state-dir "$S" --limit 20       # recovery.rollback present; audit NOT rolled back
+# 4. The next point allocated is S2, never a reused S1:
+uv run teli policy set budgets.max_steps_per_goal 90 --state-dir "$S"
+uv run teli rollback --list --state-dir "$S"        # expect S2 verified alongside S0/S1
 ```
 
 Expected: doctor names the integrity failure with a remedy (exit 1 —
 integrity, not advisory; a down-but-startable daemon in the same report
-would be advisory and would not fail doctor); the corrupt
-point is listed but refused; rollback restores the last verified point
-(schema version read from the tag via `git show` before checkout,
-hash-verified before promotion, detached-HEAD tag checkout, DB
-reconciled, readiness rewritten `ready`); status returns to ready;
-incident + rollback are in the audit log. Rollback with a
+would be advisory and would not fail doctor) and enters safe mode;
+the corrupt point is listed but refused with no state change;
+rollback to the verified point works from safe mode, clears it, and
+restores the pre-change policy value (schema version read from the
+tag via `git show` before checkout, snapshot re-hashed and reconciled
+against the audit-recorded manifest hash before promotion,
+detached-HEAD tag checkout, DB reconciled, readiness rewritten
+`ready`); status returns to ready; incident + rollback are in the
+audit log, which is never rolled back. Rollback with a
 queued/paused/blocked goal present refuses (exit 2, listing it) unless
-`--force`.
+`--force`. With no recovery points at all (e.g. safe-limited),
+`rollback --list` exits 0 with an empty list and a rollback attempt
+exits 2 `no_recovery_point`.
 
 ## Scenario 6 — Operator visibility, pause/resume/stop (US5, FR-018/019)
 
@@ -193,26 +213,44 @@ DEMO=$(make_demo)   # own fresh repo; slow.py runs ~60 s
 uv run teli run "Run python3 slow.py and report its final output" \
   --state-dir "$S" --cwd "$DEMO" &
 RUN_PID=$!
-GOAL=$(uv run teli status --state-dir "$S" --json \
-  | python3 -c 'import json,sys; print(json.load(sys.stdin)["active_goal_id"])')
+# Wait (bounded) for the goal to be claimed — active_goal_id is null
+# until then; never read it once and race the claim:
+GOAL=""
+for i in $(seq 1 60); do
+  GOAL=$(uv run teli status --state-dir "$S" --json \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["active_goal_id"] or "")')
+  [ -n "$GOAL" ] && break; sleep 1
+done
+[ -n "$GOAL" ] || { echo "goal never became active" >&2; exit 1; }
 uv run teli status --state-dir "$S" --goal "$GOAL"
-uv run teli pause --state-dir "$S" --goal "$GOAL"
-wait_goal "$S" "$GOAL" paused 30        # specific goal, bounded wait
+uv run teli pause --state-dir "$S" --goal "$GOAL"   # flag write audits goal.pause_requested;
+                                                    # SIGTERM sent only after it succeeds
+wait_goal "$S" "$GOAL" paused 90        # specific goal, bounded wait; pause takes
+                                        # effect at the next step boundary, so a
+                                        # running slow.py action may finish first (~60 s)
 wait $RUN_PID; echo "exit=$?"           # expect 5 (operator pause)
 uv run teli resume "$GOAL" --state-dir "$S" &
 RUN_PID=$!
-wait_goal "$S" "$GOAL" running 30
-uv run teli stop --state-dir "$S" --goal "$GOAL"
-wait_goal "$S" "$GOAL" stopped 30
+wait_goal "$S" "$GOAL" running 60
+uv run teli stop --state-dir "$S" --goal "$GOAL"    # audits goal.stop_requested, then SIGTERM
+wait_goal "$S" "$GOAL" stopped 30       # stop kills the action process group — no 60 s wait
 wait $RUN_PID; echo "exit=$?"           # expect 6 (stopped externally)
-uv run teli audit --state-dir "$S" --goal "$GOAL"
+uv run teli resume "$GOAL" --state-dir "$S"; echo "exit=$?"  # expect 2: stopped is terminal
+uv run teli audit --state-dir "$S" --goal "$GOAL"   # pause_requested/paused/resumed/
+                                                    # stop_requested/stopped all present
 ```
 
-Expected: status shows the active goal/work unit; pause halts at a step
-boundary (`paused`, `pause_reason = operator`, resumable after process
-exit, foreground exit 5), resume continues it, stop halts safely and
-marks the goal `stopped` (foreground exit 6); audit for the goal
-reconstructs decisions, actions, evidence, and the interruption.
+Expected: status shows the active goal/work unit; pause is recorded
+(`goal.pause_requested`), halts at a step boundary (`paused`,
+`pause_reason = operator`, resumable after process exit, foreground
+exit 5) — it does not kill a running shell action, hence the 90 s
+bounded wait; resume continues it; stop is recorded
+(`goal.stop_requested`), kills the current action's process group,
+and marks the goal `stopped` (terminal, foreground exit 6, final
+`slow.py` output never reported); audit for the goal reconstructs
+decisions, actions, evidence, and both interruptions. A pause/stop
+whose flag write times out behind an exclusive maintenance section
+exits 2 with the flag not set and no SIGTERM sent — retry it.
 
 ## Scenario 7 — Test suites (no GPU required)
 

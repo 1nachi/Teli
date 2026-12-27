@@ -168,7 +168,22 @@ integrity vs advisory (doctor truncate-then-report), keyed daemon
 ownership by backend@endpoint, defined generation copy-forward and
 pre-bootstrap policy adoption, pinned JSON error/nullability shapes,
 persisted consumed counters, ordered rollback with compensating
-actions, and canonical audit hashing — still without changing scope.
+actions, and canonical audit hashing — still without changing scope. Remediation
+cycle 4 (analyze round 6) made recovery-point identity monotonic
+outside any restored DB (scan DB + snapshots + git tags + audit under
+the exclusive lock, ids never reused, snapshot self-row
+`verified=false` reconciled against the audit-recorded manifest
+hash), tabulated routing interruption by phase × pause/stop/claim
+loss, gave doctor a per-form lock protocol with a side-effect-free
+candidate check, completed `Entity.field` task citations, bounded
+brief exclusive sections with a recorded holder exempting heartbeat
+age from the 900 s reclaim, added routing backend retry and the
+adapter switch operation, a writer matrix, readiness/doctor edges,
+per-command JSON outcome-vs-error shapes, daemon endpoint provenance,
+credential-assignment closure, the missing audit events and
+budget-override grant path, tier-match precedence, the multi-GPU
+formula, and capability cross-validation — still without changing
+scope.
 Terminology note: constitution "repair kernel" = this plan's "recovery
 core"; constitution text is unchanged (amendment is the operator's call).
 
@@ -294,7 +309,12 @@ committed.
    (data-model.md Profile/Tier).
    Reference-tier presets declare `[ollama]` only until llama.cpp is
    provisioned on the host (R-03); hybrid-offload presets declare
-   `[llama.cpp]` and require it present.
+   `[llama.cpp]` and require it present. Tier matching is
+   first-match by ascending `Profile.priority`, no-match exhausts
+   with `no_tier_matched`, VRAM terms use the single selected GPU
+   (largest usable, never summed), and catalog load cross-validates
+   capability providers against model capabilities before selection
+   (data-model.md, cycle 4).
 3. **Acquire**: before acquire/shadow, the selected adapter **ensures its
    daemon**: if the backend needs a daemon and it is down but startable
    (Ollama: binary present, local endpoint), the adapter starts it
@@ -364,8 +384,10 @@ committed.
    else carried — and a pre-bootstrap `state/policy.json` is adopted
    into the first generation and removed after success), atomically
    swap `state/current`, then take the recovery
-   point snapshot of that generation (`S0` on first bootstrap only;
-   re-bootstrap takes the next `S<n>` — data-model.md RecoveryPoint),
+   point snapshot of that generation (id allocated by the monotonic
+   scan outside the restored DB — `S0` only when no point trace
+   exists anywhere, ids never reused — data-model.md RecoveryPoint
+   identity),
    write `state/readiness.json` (`ready`), clear any safe mode, emit
    `recovery.promoted` (`flow: bootstrap`), and
    audit the whole selection trail. If snapshot creation fails, the
@@ -397,9 +419,19 @@ committed.
   The switch then executes in exactly this order:
   1. **Acquire first, unload later**: for the first qualifying candidate,
      ensure its daemon and acquire/verify its model (download counted
-     against the goal's `consumed_download_bytes`) while the current
+     against the goal's `consumed_download_bytes`, partial downloads
+     included — data-model.md Goal) while the current
      model is still resident — no VRAM is needed to fetch weights, and
-     an acquire failure here costs nothing live; try the next candidate.
+     an acquire failure here costs nothing live. **Backend retry
+     (cycle 4)**: an infra acquire failure (daemon start failure,
+     load/network/download transient) retries the **same preset's
+     next surviving backend** in validator order before the next
+     preset is considered; a model-attributable failure (digest
+     mismatch, license/validation) advances to the next preset. A
+     candidate whose uncached model size exceeds the remaining
+     download budget, or whose effective budget caps are already met
+     by consumed counters (cap re-evaluation, data-model.md), is
+     skipped with that reason before any acquire.
   2. **Brief exclusive maintenance section #1 — recovery point**: take
      the maintenance lock exclusively (lock protocol below; wait bound
      120 s), create+verify a recovery point of the pre-switch state
@@ -411,7 +443,17 @@ committed.
      `blocked` naming the maintenance lock (exit 1).
   3. **Unload current → load candidate → shadow**: unload the current
      model, load the candidate, run the shadow-evaluation probe set
-     (bounded as in bootstrap; audited `routing.shadow_evaluation`).
+     (bounded as in bootstrap; audited `routing.shadow_evaluation`;
+     probe tokens/API calls charged to the goal's consumed counters,
+     no step consumed — data-model.md Goal). A shadow **infra**
+     failure retries the same preset's next surviving backend
+     (unload candidate → load same model on next backend → shadow;
+     the old model is not reloaded between backend retries) before
+     any next preset; a shadow **model** failure advances the preset
+     chain via step 4. If accounting the shadow charges exhausts a
+     token/API cap, the candidate is not swapped in: unload it,
+     reload the old model, and end the goal `failed` naming the
+     budget (`budget.exhausted`, exit 1).
      Shadow cannot precede unload — one resident model (FR-009) means
      the candidate can only be probed in the current model's place.
      **Model-lock transfer**: the model lock is held by the control
@@ -426,7 +468,20 @@ committed.
      load/shadow are skipped entirely (the resident model is already
      admitted at that context) and only the config swap (step 5) runs;
      same model at a different context or on a different backend
-     unloads, reloads, and shadows like any candidate.
+     unloads, reloads, and shadows like any candidate. **Adapter
+     switch operation (cycle 4)**: the switch is exactly
+     `stop(old_handle)` (unload model, wait VRAM free, daemon left
+     running — for llama.cpp its per-model server child stops) →
+     registry `resident: null` → ensure candidate daemon (already
+     ensured at acquire) → `start(candidate)` → registry
+     `resident: candidate`, all under the control process's held
+     model lock and lock token: adapters never acquire or release
+     the model lock themselves during a switch, and `start`/`stop`
+     are distinct operations (contracts/task-result.md serving
+     contract). An `api` candidate has no local residency: the local
+     model is still unloaded, the registry records the API model as
+     resident, and the lock stays held so no local model can load
+     concurrently.
   4. **On candidate load/shadow failure: reload the old model** —
      unload the candidate if it loaded, reload the previous
      model/backend/context under the same held model lock, and verify
@@ -445,6 +500,13 @@ committed.
      `state/readiness.json` (`ready`, new preset), release the lock,
      then audit `routing.fallback` (with acceptance result) and
      `recovery.promoted` (`flow: routing`) before the goal continues.
+     **Claim and flag recheck before swap (cycle 4)**: inside the
+     exclusive section, before building/swapping the generation, the
+     control process re-reads the goal row fresh and verifies the
+     owner triple still matches itself and neither `pause_requested`
+     nor `stop_requested` is set; a lost claim or a set flag aborts
+     the swap (interruption table below) — config never swaps under
+     a superseded owner or over a recorded operator interruption.
      If this lock acquisition times out after a passed shadow, the
      candidate is unloaded, the old model reloaded (step 4), and the
      goal ends `blocked` naming the maintenance lock — config never
@@ -457,6 +519,35 @@ committed.
   with the old model resident and the old config/readiness untouched.
   The capability registry exists as data so later releases add pools
   without redesign.
+- **Routing interruption table (cycle 4, normative)**. Pause/stop are
+  DB flags (SIGTERM is sent only after the flag write succeeds —
+  cross-process mechanics); the loop re-reads flags and verifies the
+  claim owner triple at every routing phase boundary, before unload,
+  and inside the swap section (above). "Reload old" means unload any
+  candidate, reload the previous model/backend/context under the held
+  model lock, and verify residency; config/readiness name the old
+  preset in every row until the swap commits. Pause ends the goal
+  `paused` (`pause_reason = operator`, exit 5), stop ends it
+  `stopped` (exit 6, stop wins over pause), claim loss makes no
+  goal-state writes, audits `goal.claim_lost`, and exits 6 — in every
+  claim-loss row cleanup still unloads the candidate and best-effort
+  reloads the old model before releasing the model lock, because the
+  next claimant's config names the old preset; if that reload fails,
+  no model is left resident and the next `start()` retries the load.
+
+  | Phase | Pause requested | Stop requested | Claim lost |
+  |---|---|---|---|
+  | Acquire (old resident) | Abort acquire (partial download counted, quarantined); old resident/config untouched; pause | Same cleanup; stop | Abort acquire; old resident untouched; exit 6, no writes |
+  | Recovery-point section (exclusive) | Flag writers wait behind the section (30 s bound; on timeout exit 2, flag **not** set, no SIGTERM — retry); a flag recorded before the section is honoured after release, before unload: point stays verified, old resident/config; pause | Same; stop | Heartbeat age behind the verified section is reclaim-exempt (lock protocol); a claim already lost before the section aborts routing before unload, point stays verified, old resident; exit 6 |
+  | Unload current | Complete the unload, reload old, then pause; reload failure → `blocked` naming reload, exit 1 | Complete unload, reload old, then stop; reload failure still stops (terminal, config old, none resident), exit 6 | Complete unload, best-effort reload old; exit 6, no writes |
+  | Load candidate | Abort load, unload candidate if resident, reload old, pause; reload failure → `blocked` exit 1 | Same cleanup, then stop (reload failure still stops, exit 6) | Unload candidate, best-effort reload old; exit 6 |
+  | Shadow | Abort probes (probe process group reaped, model call aborted best-effort; tokens/API calls already spent stay consumed), unload candidate, reload old, pause | Same cleanup, then stop | Same cleanup, best-effort reload old; exit 6 |
+  | Reload-old (after candidate failure) | Interruption deferred until reload completes, then pause; reload failure → `blocked` exit 1 | Deferred until reload completes/fails, then stop either way, exit 6 | Deferred until reload completes/fails; exit 6, no writes |
+  | Generation swap (exclusive) | A flag set before the section aborts the swap at the recheck: unload candidate, reload old, pause. During the section flag writers wait (30 s; timeout exit 2 flag-not-set, no SIGTERM, retry after). A flag set after the swap commits is honoured at the next step boundary with the candidate resident and configured — routing is not rolled back | Same, with stop | Claim recheck inside the section aborts the swap: unload candidate, best-effort reload old, exit 6, config unchanged. Claim loss detected only after the swap commits leaves the candidate configured; cleanup unloads it (next claimant loads from config), exit 6 |
+
+  A pause/stop flag already set when the fallback threshold trips
+  prevents routing from starting at all: the interruption is honoured
+  at that step boundary first.
 - Verification is deterministic first: exit codes, operator-supplied
   acceptance command, test suites discovered in the target repo, file-state
   assertions. Model self-assessment is recorded but never counts as proof.
@@ -484,7 +575,12 @@ in contracts/task-result.md, are destructive regardless of workspace**
 approval. Cycle-3 classifier closure: `/proc` and `/sys` reads are
 routine only for the named safe files enumerated in
 contracts/task-result.md (every other `/proc`/`/sys` path asks);
-background execution (`&`, `nohup`, `setsid`, `disown`) asks; the shell
+background execution (`&`, `nohup`, `setsid`, `disown`) asks;
+credential assignment in **any** form asks (leading assignment,
+`env NAME=value …`, `export`/`declare`/`local`/`typeset`/`readonly`
+assignments, any compound segment — contracts/task-result.md),
+including assignment to the custom name in `Policy.api_credential_env`
+even when it matches no credential pattern; the shell
 executor scrubs credential environment variables (`Policy.
 api_credential_env` plus every `*_KEY`/`*_TOKEN`/`*_SECRET` name) from
 the action environment and reaps the action's whole process group on
@@ -520,7 +616,7 @@ and apply per the mid-goal timing table in data-model.md Policy (never
 mid-action; a goal's `mode_override` beats policy mode for that goal);
 `policy set`/`mode set` before first bootstrap create the state
 directory and a policy file with defaults, with the recovery point
-deferred to bootstrap's S0 (there is no prior state to snapshot —
+deferred to bootstrap's first point (there is no prior state to snapshot —
 `mode` is sugar for `policy set autonomy_mode`, same exception); if
 recovery-point creation fails, the operation that needed it aborts before
 making its change, exits 1, and is audited (an AI `policy_revise` whose
@@ -581,7 +677,12 @@ recovery point fails is refused and audited, loop replans).
   (`doctor` reachability) never start a daemon — they report
   down-but-startable. llama.cpp's per-model server process is the
   adapter's own child and is stopped by `stop()`; that is model unload,
-  not daemon ownership.
+  not daemon ownership. Endpoint provenance per backend (Ollama
+  `$OLLAMA_HOST`/default, API policy endpoint, llama.cpp/vLLM
+  adapter-managed ephemeral, MLX/stub in-process), normalisation, and
+  the daemon-object values for `api`/`stub`/`llama.cpp` are normative
+  in data-model.md DaemonRecord; stale daemon records are cleared
+  only by write-capable commands.
 
 ### Audit (FR-010, SC-005)
 
@@ -612,8 +713,15 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
 - **Recovery point** = git tag `teli-rp-<id>` on code + immutable snapshot
   directory of state (config, policy, catalog manifest, DB checkpoint,
   host profile) with a hash manifest; verified by re-hashing before it
-  counts (FR-011, SC-003). Audit is never snapshotted/rolled back;
-  artifacts are retained (data-model.md RecoveryPoint).
+  counts (FR-011, SC-003). Ids are allocated monotonically outside any
+  restored DB (scan DB + `snapshots/` + git tags + audit under the
+  exclusive lock, never reused); the snapshot DB's self-row reads
+  `verified=false` forever and considered-verified is reconciled
+  against the audit-recorded manifest hash + acceptance + tag
+  (data-model.md RecoveryPoint identity). Audit is never
+  snapshotted/rolled back; artifacts are retained. Candidate
+  acceptance uses the side-effect-free `check_candidate_generation`,
+  never plain doctor (data-model.md DoctorRecord).
 - **Promote** = candidate generation (copy-forward for bootstrap/
   routing/policy, snapshot copy for rollback — data-model.md generation
   carry-over) built in a temp directory, acceptance-checked there, then
@@ -711,7 +819,9 @@ this fallback chain is the only one, everywhere). Global options
   or whose `claim_heartbeat_at` is stale (> 120 s) with the owner pid
   not verifiably alive, or stale > 900 s regardless of pid liveness
   (hung owner; brief exclusive maintenance sections may legitimately
-  delay the refresher — lock protocol below), is transitioned to
+  delay the refresher — lock protocol below; heartbeat age behind a
+  verified exclusive holder record covering the goal is exempt from
+  the 900 s reclaim, cycle 4), is transitioned to
   `blocked` with `blocked_reason = interrupted` and `claim_generation`
   incremented, audited (`goal.interrupted`), and the claim proceeds — a
   killed control process never wedges the queue. The operator
@@ -777,8 +887,38 @@ this fallback chain is the only one, everywhere). Global options
   commits before the check (and is seen) or waits behind the lock; the
   race is closed. `policy set` during an active goal takes exclusive
   briefly (snapshot + candidate generation + swap); claims and flag
-  writers wait behind it under their bounds above. **Lock ordering**:
-  maintenance lock before audit lock, never the reverse; a writer that
+  writers wait behind it under their bounds above. **Brief
+  exclusive-section bound (cycle 4)**: policy/routing exclusive
+  sections during an active goal have a **maximum hold target of
+  30 s**. The snapshot/copy set is size-bounded to make that
+  attainable: before entering a brief section the operation estimates
+  the copy set (DB file + WAL + config/policy/host-profile/
+  catalog-manifest); if it exceeds **512 MiB**, a policy change
+  during an active goal refuses exit 2 (`maintenance_timeout`,
+  nothing changed, retry when no goal is active — with no active goal
+  the section may hold longer) and a routing fallback aborts before
+  unload with the goal `blocked` naming the exclusive-section size
+  bound (exit 1). Bootstrap and rollback hold exclusive for their
+  whole run with no active goal and are not brief sections. The 30 s
+  figure is a target, not a mid-section abort: a section that
+  overruns completes (aborting mid-swap would be worse), and the
+  consequences are stated — pause/stop flag writers wait 30 s and
+  then **fail exit 2 with the flag not set and no SIGTERM sent; the
+  operator retries**, so pause/stop during a long exclusive section
+  is **not guaranteed** on the first attempt. **Holder record**: an
+  exclusive holder writes `<state-dir>/maintenance-holder.json`
+  `{schema_version, pid, process_start_time, operation, goal_id,
+  acquired_at}` atomically after acquiring and removes it before
+  releasing (only its own); shared holders write no record. A
+  verified live holder record (pid + start time match) covering a
+  goal exempts that goal's heartbeat age from the 900 s stale-claim
+  reclaim for the section's duration (data-model.md Goal); a dead
+  holder's record is stale and cleared by the next write-capable
+  command. Doctor's per-form lock protocol (plain shared,
+  `--safe`/`--clear-safe`/`--stop-daemon` exclusive, 120 s bounds)
+  is normative in data-model.md DoctorRecord. **Lock ordering**:
+  maintenance lock before daemon lock before audit lock, never the
+  reverse; a writer that
   needs both takes maintenance first (recovery-point creation audits
   inside its exclusive section under this order), and flag writers
   release shared before appending their audit event. All config/
@@ -790,11 +930,61 @@ this fallback chain is the only one, everywhere). Global options
   (`seq`, `prev_hash`), appends its record(s), and fsyncs if material,
   then releases. No code path appends to `audit.jsonl` outside this
   protocol, so the hash chain cannot fork under concurrent invocations.
+- **Writer matrix (cycle 4, normative)**. Every state writer, its
+  lock, wait bound, whether it re-resolves `current`, its failure
+  behaviour, and its audit event. Lock ordering maintenance → daemon
+  → audit; model lock is held by the control process and never taken
+  while holding maintenance shared. "Re-resolve" = resolve `current`
+  fresh for that write, never a cached generation path.
+
+  | Writer (object) | Lock | Wait | Re-resolve | On failure | Audit |
+  |---|---|---|---|---|---|
+  | `run` goal insertion (Goal row `queued`) | maintenance shared + DB `BEGIN IMMEDIATE` | 120 s | yes, inside the hold | timeout/refusal exit 2/3, **no goal persisted** | `goal.submitted` appended inside the hold (maintenance → audit) before release |
+  | Claim / reclaim / resume claim (Goal claim fields) | maintenance shared + DB transaction | poll to 30 min | yes | timeout exit 2, goal stays `queued`/`paused` | `goal.claimed` / `goal.interrupted` / `goal.resumed` |
+  | Heartbeat refresher (`claim_heartbeat_at`) | maintenance shared | 5 s, then skip beat | yes, per beat | 0 rows = claim lost (fencing); skipped beat absorbed by stale rules + holder exemption | `goal.claim_lost` by the loop |
+  | Goal/work-unit/action state + consumed counters (step boundary) | maintenance shared, conditional owner triple | 30 s | yes | 0 rows = claim lost, no further writes, exit 6 | per-transition `goal.*`/`action.*` |
+  | Pause/stop flag (`pause_requested`/`stop_requested`) | maintenance shared | 30 s | yes | timeout exit 2, flag not set, **no SIGTERM**, retry | `goal.pause_requested`/`goal.stop_requested` only on successful newly-set flag |
+  | Direct stop of queued/paused/blocked goal | maintenance shared + DB transaction | 30 s | yes | timeout exit 2, goal unchanged, retry | `goal.stop_requested` + `goal.stopped` |
+  | Policy/mode change + AI `policy_revise` (RP + candidate generation + swap) | maintenance exclusive (brief section) | 120 s | candidate built from live generation inside the hold | timeout: operator exit 2 nothing changed; AI refused, step consumed. RP failure: abort before change, exit 1 / refused | `recovery.point_created`/`point_verified` or `point_failed`, `policy.revised` (+ `budget.override` on a budget raise) or `policy.revision_refused`, `recovery.promoted` |
+  | Bootstrap (generation + swap + RP + readiness + safe-mode clear) | maintenance exclusive, whole run | 120 s to acquire | n/a (builds generation) | any failure leaves previous config/readiness intact (or none on first bootstrap), exit 1/2/3 per contract | `bootstrap.*`, `recovery.point_*`, `recovery.promoted` |
+  | Routing RP section; routing swap section (+ readiness) | maintenance exclusive (brief sections) | 120 s each | yes, claim/flag recheck inside swap section | RP-section timeout: fallback aborted, goal `blocked` exit 1, old resident. Swap-section timeout: unload candidate, reload old, `blocked` exit 1 | `recovery.point_*`, `routing.fallback`/`fallback_failed`, `recovery.promoted` |
+  | Rollback (candidate generation + checkout + swap + reconcile + readiness/safe-mode) | maintenance exclusive, whole run | 120 s to acquire | n/a | compensating actions per data-model.md; exit 1, safe mode if integrity in doubt | `recovery.rollback` + `recovery.promoted`, or `recovery.rollback_failed` |
+  | Plain doctor (`doctor-last.json`, torn-tail truncation, stale daemon-key clear; safe-mode entry on integrity failure) | maintenance shared for checks, then release + exclusive to enter safe mode; daemon lock for map clear; audit flock for truncation/event | 120 s each | yes, under shared hold; re-resolve + recheck under exclusive | shared timeout exit 2 writing nothing; exclusive timeout exit 1, problems named, safe mode not entered, warning | `audit.tail_truncated` if any, `doctor.checked`, `recovery.safe_mode_entered` if entered |
+  | Doctor `--safe` / `--clear-safe` (safe-mode file + `doctor-last.json`) | maintenance exclusive | 120 s | yes | timeout exit 2, safe mode untouched; `--clear-safe` with integrity problems exit 1, safe mode remains | `doctor.checked`, `recovery.safe_mode_entered`/`_cleared` |
+  | Doctor `--stop-daemon` (daemon kill + map key clear) | maintenance exclusive, then daemon lock | 120 s | yes | active goal/external/no record exit 2, daemon untouched | `backend.daemon_stopped` |
+  | Daemon record write (adapter `start()` ensuring daemon) | daemon lock (brief map read-modify-write); bootstrap already holds maintenance exclusive, run/routing take daemon lock alone | 30 s | endpoint from config snapshot | timeout: daemon may be running unrecorded — treated as external thereafter, never killed; start proceeds only if reachable, else infra failure | `backend.daemon_started` |
+  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear; a failed clear is an advisory, never fatal | none (doctor reports advisories in `doctor.checked`) |
+  | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | torn tail truncated only by write-capable commands before first append | the event itself; `audit.tail_truncated` for truncation |
+  | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
+  | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
+  | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless | evidence refs in the owning event |
+  | GapRecord insert | maintenance shared, conditional owner when in-goal | 30 s | yes | claim lost = no write | `gap.recorded` |
+  | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
+  | Maintenance holder record | written/removed by the exclusive holder itself | n/a | n/a | stale record confers no exemption; cleared by next write-capable command | none |
+
+  **`run` eligibility + insertion are atomic (cycle 4)**: readiness
+  (incl. missing/corrupt readiness record), safe-mode overlay,
+  preset eligibility for `--allow-api`/`--allow-offload`, `--mode`,
+  and `--cwd` are checked and the Goal row inserted inside one
+  shared-maintenance hold with `current` re-resolved inside it, so a
+  concurrent bootstrap/policy/routing/rollback swap cannot change
+  the configuration between check and insertion; `goal.submitted`
+  is appended before the hold is released. Refusals persist no goal.
+  `resume` likewise re-checks readiness inside its claim
+  transaction. Claim eligibility for a queued goal is re-checked at
+  claim time under the same rule.
 - **Stop/pause**: `teli stop`/`teli pause` set `Goal.stop_requested` /
   `Goal.pause_requested` in the DB (the mechanism — a shared-lock,
   re-resolve-per-write transaction per the lock protocol; 30 s wait
-  bound, then exit 2 flag-not-set) and, as a latency
-  optimisation only, SIGTERM the control process named by the pidfile.
+  bound, then exit 2 flag-not-set) and, **only after the flag write
+  has succeeded** and only when the pidfile verifies a live control
+  process for that same goal, SIGTERM that process as a latency
+  optimisation. A failed/timed-out flag write sends **no SIGTERM**
+  (cycle 4) — a signal without the recorded flag would be an
+  unrecorded interruption. Successful flag writes audit
+  `goal.pause_requested`/`goal.stop_requested`; the pause/stop
+  guarantee during a brief exclusive section is retry-on-exit-2, as
+  stated in the lock protocol.
   **Pidfile lifecycle (normative)**: `<state-dir>/run.pid` contains
   `{schema_version, pid, process_start_time, goal_id}` and is owned by
   the control process holding the claim: that process writes it
