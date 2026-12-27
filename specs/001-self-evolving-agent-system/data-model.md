@@ -37,11 +37,14 @@ Bootstrap verifies every file hash before use (FR-020).
 (sha256), `size_bytes`, `quantization`, `context_max`, `license`
 (spdx + commercial_use bool + notes), `capabilities[]` (coding, planning,
 vision…), `provenance[]` (benchmark, version, date, score, source URL),
-`runtime_requirements` (backend, min_vram_mib incl. KV at preset context).
+`runtime_requirements` (eligible_backends[], min_vram_mib incl. KV at preset
+context, cpu_ram_mib when hybrid offload, required backend features).
 
 **Preset** (operating configuration candidate): `id`, `tier`,
 `control_model` (ModelRecord id), `context_tokens`, `fallback_preset_id`,
-`budgets` (see Policy), `requires[]` (runtime names).
+`budgets` (see Policy), `requires[]` (runtime names),
+`eligible_backends[]`, `offload` (none | hybrid; hybrid requires
+`allow_offload` + validator RAM-headroom pass, research.md R-04).
 
 **Profile/Tier**: `id`, match rules (min VRAM, ISA, RAM), `preset_chain[]`
 (ordered fallback), `envelope` (usable VRAM budget, KV headroom).
@@ -50,14 +53,15 @@ vision…), `provenance[]` (benchmark, version, date, score, source URL),
 
 Selected preset + resolved values: `preset_id`, `control_model` (id +
 digest), `backend`, `context_tokens`, `autonomy_mode`, `allow_api` (bool,
-default false), `budgets`, `selected_at`, `selection_trail[]` (presets
+default false), `allow_offload` (bool, default false), `budgets`, `selected_at`, `selection_trail[]` (presets
 rejected + reasons). Written by bootstrap; changes create a recovery point
 first (FR-011).
 
 ## Policy (JSON: `state/policy.json`, versioned in git when in-repo)
 
 `autonomy_mode` (`ask-always` | `ask-destructive` | `never-ask`, default
-`ask-destructive`), `allow_api`, `license_policy` (commercial use allowed?),
+`ask-destructive`), `allow_api`, `allow_offload` (default false),
+`license_policy` (commercial use allowed?),
 `budgets`: `max_steps_per_goal`, `max_wall_seconds_per_goal`,
 `max_download_bytes`, `max_disk_bytes_state`, `max_shell_seconds`.
 Revisable by operator command or audited AI revision with justification

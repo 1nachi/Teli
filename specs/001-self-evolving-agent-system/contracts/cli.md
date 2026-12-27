@@ -16,12 +16,16 @@ required but no interactive terminal (action queued, goal paused).
 
 ## Commands
 
-### `teli bootstrap [--offline] [--preset ID]`
+### `teli bootstrap [--offline] [--preset ID] [--allow-offload]`
 Probe host, select operating configuration from catalog, acquire/verify
 model, smoke test, write config + recovery point S0.
 - `--offline`: never touch network; use cached models only.
 - `--preset`: operator override of selection (still validated; invalid
   preset is refused with reasons, not forced).
+- `--allow-offload`: permit hybrid CPU/GPU offload presets; still refused
+  unless the validator RAM-headroom check passes (research.md R-04).
+  Backend is selected per preset+host, none primary (R-03), and reported
+  in the output with selection reasons.
 - Output: host profile summary, selected preset/model, rejected presets
   with reasons, readiness state (`ready` | `safe-limited`).
 - Exit 0 if ready; 3 if safe-limited (still a successful bootstrap);

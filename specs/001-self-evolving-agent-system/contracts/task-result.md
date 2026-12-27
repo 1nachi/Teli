@@ -97,6 +97,9 @@ stop(handle)                                      # unload, wait VRAM free
 metrics(handle) -> {load_seconds, peak_vram_mib, tokens_per_second}
 ```
 
-Backends: Ollama (v1). Remote API backend implements the same contract and
-is reachable only with `allow_api` policy opt-in. No backend may bypass the
+Backends: none primary. Each catalog preset declares eligible backends
+(Ollama, llama.cpp, vLLM, MLX, remote API); the validator selects per
+preset+host and audits the choice (research.md R-03). Remote API is
+reachable only with `allow_api` policy opt-in; hybrid-offload presets only
+with `allow_offload` opt-in and validator RAM-headroom pass (R-04). No backend may bypass the
 model lock for local weights (FR-009).
