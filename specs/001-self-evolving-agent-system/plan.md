@@ -435,8 +435,8 @@ committed.
    the GapRecord closure sweep (`gap.closed` per non-terminal
    gap for a capability the selected preset provides —
    data-model.md GapRecord), and audit the whole selection trail
-   (relative event order with only the intervening events
-   data-model.md AuditEvent enumerates). If the pre-change point fails,
+   (audit order per the canonical data-model.md AuditEvent
+   audit-order statement). If the pre-change point fails,
    bootstrap aborts before the swap; if the post-selection
    snapshot fails, the `current` swap is rolled back and a
    verified pre-change point is retained: first bootstrap leaves
@@ -794,20 +794,18 @@ Append-only `audit.jsonl`, one JSON object per line: `ts`, `seq`, `actor`
 `evidence` (artifact hashes), `outcome`, `prev_hash` (hash chain so tampering
 or truncation is detectable). Material events fsync (enumerated in
 data-model.md AuditEvent, with the closed event-name list and per-event
-detail schema). **Torn tail**: a torn/partial last line (crash
-mid-append) is truncated **only by a write-capable command** (closed
-enumeration in data-model.md AuditEvent — `doctor` included: doctor is
-write-capable and verify-then-truncate-then-reports) under the
-audit flock before its first append, and only after verifying
-the complete-line prefix under that flock: a corrupt prefix,
-even with a torn fragment trailing it, is never truncated or
-appended to (corrupt-audit rules, data-model.md DoctorRecord);
-an only-torn tail is truncated (`audit`/`status` are read-only
-here: they report it, never truncate); the truncation event
-records the lost seq range and seq continues at last-valid + 1
-(data-model.md). Earlier lines are never
-rewritten, and a corrupt non-tail line is a hard integrity error
-(`doctor` names it). Concurrent CLI invocations (`mode`, `stop`,
+detail schema). **Torn tail**: truncation of a torn/partial last
+line (crash mid-append), its placement in the chain, and the
+doctor terminal-truncation exception are the canonical
+data-model.md AuditEvent audit-order statement, incorporated by
+reference; the write-capable command set and torn-tail mechanics
+(verify the complete-line prefix under the audit flock, a corrupt
+prefix never truncated or appended to, lost seq range recorded,
+seq continuing at last-valid + 1) are data-model.md AuditEvent.
+Earlier lines are never rewritten, and a corrupt non-tail line
+is a hard integrity error (doctor names it as `audit_chain`,
+data-model.md DoctorRecord canonical enumeration). Concurrent CLI
+invocations (`mode`, `stop`,
 `pause`, `policy`, `bootstrap`, the control loop) all append through one
 flock-serialised protocol (below) — `seq`/`prev_hash` allocation cannot
 race. `teli audit` renders human-readable history; the rebuildable
@@ -833,8 +831,10 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
   (`verified`/`corrupt`/`unverified`) is reconciled against the
   audit-recorded manifest hash + acceptance + tag — doctor
   re-hashes every recorded-verified point, so a corrupt formerly-
-  verified point is an integrity failure, while a never-verified
-  point is advisory (data-model.md RecoveryPoint point states). Audit is never
+  verified point is a `snapshot_rehash` integrity failure,
+  while a never-verified point is an `unverified_points`
+  advisory (data-model.md DoctorRecord canonical enumeration;
+  RecoveryPoint point states). Audit is never
   snapshotted/rolled back; artifacts are retained. Candidate
   acceptance uses the side-effect-free `check_candidate_generation`,
   never plain doctor (data-model.md DoctorRecord).
@@ -866,10 +866,10 @@ plane is broken (`teli doctor`, `teli rollback` work in safe-limited mode):
   re-bootstrap never downgrades a ready system into it. `status`
   reports the effective readiness (`unbootstrapped | ready |
   safe-limited | safe-mode`) plus the persisted record and safe-mode
-  overlay separately. Doctor checks are classified integrity vs
-  advisory — healthy means zero integrity problems, advisories
-  (down-but-startable daemon included) never fail doctor or enter safe
-  mode (data-model.md DoctorRecord).
+  overlay separately. Doctor checks, severities, and the
+  healthy/`--clear-safe` outcomes are the canonical
+  data-model.md DoctorRecord enumeration, incorporated by
+  reference.
 - v1 isolation is classifier-level, under the trusted-workspace model
   above (recovery state not writable by direct tool actions; approval gate
   treats Teli's own checkout — the whole resolved repo tree, any path —
@@ -1245,19 +1245,19 @@ this fallback chain is the only one, everywhere). Global options
   | Doctor `--safe` / `--clear-safe` (safe-mode file + `doctor-last.json`) | maintenance exclusive | 120 s | yes | timeout exit 2, safe mode untouched; `--clear-safe` with integrity problems exit 1, safe mode remains | `doctor.checked`, `recovery.safe_mode_entered`/`_cleared` |
   | Doctor `--stop-daemon` (daemon kill + map key clear) | maintenance exclusive, then daemon lock | 120 s | yes | active goal/external/no record exit 2, daemon untouched | `backend.daemon_stopped` |
   | Daemon record write (adapter `start()` ensuring daemon) | daemon lock (brief map read-modify-write); bootstrap already holds maintenance exclusive, run/routing take daemon lock alone | 30 s | endpoint from config snapshot | timeout: daemon may be running unrecorded — treated as external thereafter, never killed; start proceeds only if reachable, else infra failure | `backend.daemon_started` |
-  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; holder-record synthesis/clearing under a shared maintenance hold; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear or synthesize; a dead covering holder (`goal_id` non-null) or dead unknown-null holder (`goal_id: null`, `goal_id_unknown: true`) is synthesized into `last_released` grace, never simply cleared, while a dead known-none holder (`goal_id_unknown: false`) is cleared as stale with no grace; a failed clear/synthesis is an advisory, never fatal, and leaves the record for the next write-capable observer | none (doctor reports advisories in `doctor.checked`) |
-  | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | prefix verified under the flock before any truncation/append; only-torn tail truncated only by write-capable commands before first append; corrupt prefix (torn fragment or not) never truncated/appended to | the event itself; `audit.tail_truncated` for truncation |
+  | Stale daemon-key / stale pidfile / stale pre-bootstrap policy / stale holder-record clearing | daemon lock for the map; atomic unlink otherwise; holder-record synthesis/clearing under a shared maintenance hold; **write-capable commands only** | 30 s (map) | n/a | read-only commands never clear or synthesize; a dead covering holder (`goal_id` non-null) or dead unknown-null holder (`goal_id: null`, `goal_id_unknown: true`) is synthesized into `last_released` grace, never simply cleared, while a dead known-none holder (`goal_id_unknown: false`) is cleared as stale with no grace; a failed clear/synthesis is an advisory under the canonical check for that record (`stale_daemon_record`/`stale_pidfile`/`stale_pre_bootstrap_policy`/`stale_holder_record`, data-model.md DoctorRecord enumeration), never fatal, and leaves the record for the next write-capable observer | none (doctor reports the advisory in `doctor.checked`) |
+  | Audit append (any event) | audit flock exclusive | blocking flock (brief) | n/a | prefix verified under the flock before any truncation/append; only-torn tail truncation and `audit.tail_truncated` placement per the canonical data-model.md AuditEvent audit-order statement; corrupt prefix (torn fragment or not) never truncated/appended to | the event itself; `audit.tail_truncated` for truncation |
   | Pidfile (`run.pid`) | none (atomic rename, owner-only removal) | n/a | n/a | stale pidfile ignored by read-only, removed by next write-capable | none |
   | Model-lock registry (`model-lock.json`) | model-lock flock held by owner; registry atomic rename | acquire: refuse if held by another live owner | n/a | second distinct model refused (FR-009) | none (residency in `routing.*`/`bootstrap.*`) |
   | Artifact store + index row | none for content-addressed file; maintenance shared for the DB index row | 30 s (index) | yes (index) | state-ceiling check before write; orphan artifact files are harmless. **Shared timeout** on the index row: the artifact file stays (orphan, hash still citable as evidence), the step ends `blocked` naming the timeout, exit 1 | evidence refs in the owning event |
-  | GapRecord insert/update/close | maintenance shared, conditional owner when in-goal (bootstrap closure inside its exclusive hold) | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated`/`gap.closed` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count; closure by `gap.closed` seq; never double-counted/double-closed); doctor reports a missing index row as advisory until then. A failed `gap.closed` append leaves the gap open for the next successful swap's sweep, swap standing (data-model.md GapRecord) | `gap.recorded` / `gap.updated` / `gap.closed` |
+  | GapRecord insert/update/close | maintenance shared, conditional owner when in-goal (bootstrap closure inside its exclusive hold) | 30 s | yes | claim lost = no write. **Shared timeout**: `gap.recorded`/`gap.updated`/`gap.closed` is still appended (audit is the source), the row write is deferred and reconciled by the next write-capable command that reads gaps (insert-if-absent by audit seq; update by dedup key + occurrence count; closure by `gap.closed` seq; never double-counted/double-closed); doctor reports a missing index row as the `gap_index_row` advisory until then (data-model.md DoctorRecord canonical enumeration). A failed `gap.closed` append leaves the gap open for the next successful swap's sweep, swap standing (data-model.md GapRecord) | `gap.recorded` / `gap.updated` / `gap.closed` |
   | Pre-bootstrap policy (`state/policy.json`) | maintenance exclusive if state dir exists, else atomic create | 120 s | n/a (no generation) | invalid key/value exit 2, nothing written | `policy.revised` once an audit log exists; deferred RP stated in output |
   | Maintenance holder record | written by the exclusive holder itself (`holder` field on acquire, `goal_id` = goal active at acquisition for every holder kind, with `goal_id_unknown: true` exactly when that goal was unreadable (unknown-null, covering any goal) and `false` for a recorded goal or known-none; moved to `last_released` with `released_at` before flock release, retained for grace; a new holder never overwrites an active grace on acquire, and its release — covering or unknown-null — extends that grace to its own `released_at`, while a known-none release confers no grace); a dead covering or unknown-null holder's release is synthesized into `last_released` (`released_at` = detection time) by the first write-capable observer under a shared hold | n/a | n/a | expired-grace record confers no exemption; cleared by next write-capable command, never during active grace; synthesis-write failure still defers that claimant's reclaim to detection + 120 s / post-detection beat; unknown-null release/synthesis confers grace covering any goal and extends a prior covering grace, known-none confers none; acquire-write failure fails the section closed before its body, release-write failure retries 5 s under the flock then leaves the `holder` entry for synthesis/fold (lock protocol) | none |
   | Doctor `--retire-point` (point retirement + `doctor-last.json`) | maintenance exclusive; audit flock for `recovery.point_retired`/`doctor.checked` | 120 s | yes | ineligible point/missing justification exit 2, corrupt audit exit 1 `integrity_failure`, nothing written in either case | `recovery.point_retired`, `doctor.checked` |
   | State-identity record (`state/state-id.json`) | maintenance exclusive, atomic create-if-absent at first state creation; recovery rewrite by next write-capable command | 120 s | n/a (outside generations) | losing creator adopts the winner's record; disagreeing traces are integrity, never a silent re-mint | none (identity rides in `recovery.point_created`) |
-  | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor advisory | none |
+  | Resume-jump counter (`state/resume-jumps.json`) | maintenance shared, inside the claim transaction | claim wait bound | n/a (outside generations) | timeout = claim timeout, counter unchanged; corrupt file treated as count 0, rewritten on next claim, doctor `resume_jump_counter` advisory (data-model.md DoctorRecord canonical enumeration) | none |
   | Generation id allocation (`gen-<ULID>`) | maintenance exclusive (candidate build) | section bound | n/a | collision regenerates the id; never reuses/overwrites a generation dir | `recovery.promoted.detail.generation_id` |
-  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | missing (beside an existing audit log)/corrupt/stale index is advisory only, never integrity; next write-capable command rebuilds it from `audit.jsonl` under the audit flock (doctor on a corrupt audit appends nothing and does not rebuild); read-only commands never rebuild/create/write it, scan JSONL directly, and report it only as stated (status `warnings[]` `audit_index: …`, audit stderr warning / no extra `--json` line, other read-only commands no field; exit codes unchanged) | none |
+  | Audit index (`state/audit-index.db`) | audit flock, after the append it indexes | blocking flock (brief) | n/a (outside generations, never rolled back) | missing (beside an existing audit log)/corrupt/stale index is the `audit_index` advisory only (data-model.md DoctorRecord canonical enumeration); next write-capable command rebuilds it from `audit.jsonl` under the audit flock (doctor on a corrupt audit appends nothing and does not rebuild); read-only commands never rebuild/create/write it, scan JSONL directly, and report it only as stated (status `warnings[]` `audit_index: …`, audit stderr warning / no extra `--json` line, other read-only commands no field; exit codes unchanged) | none |
   | Routing charge reconciliation (`Goal.charge_reconciled_seq`) | maintenance shared, inside reclaim/resume-claim transaction | claim wait bound | yes | applied exactly once by seq; timeout = claim timeout, charges remain in audit for the next attempt | `routing.charge_recorded` (the source events) |
 
   **`run` eligibility + insertion are atomic (cycle 4)**: readiness
@@ -1291,8 +1291,9 @@ this fallback chain is the only one, everywhere). Global options
     resets to `{null, 0}` before evaluating jumps — a stale id
     never counts against a different goal. **Rollback** does not
     roll this file back (the stale-id reset covers it). A corrupt
-    file is treated as `{null, 0}`, reported by doctor as an
-    advisory (`resume_jump_counter`), and rewritten on the next
+    file is treated as `{null, 0}`, reported by doctor as the
+    `resume_jump_counter` advisory (data-model.md DoctorRecord
+    canonical enumeration), and rewritten on the next
     claim — it never blocks a claim.
   - **Generation ids**: `gen-<ULID>` allocated at candidate-build
     time under the exclusive hold, regenerated on any collision
@@ -1309,7 +1310,8 @@ this fallback chain is the only one, everywhere). Global options
     commands use it only when `indexed_through_seq` reaches the
     audit tail, otherwise they scan `audit.jsonl` directly and
     write nothing. A missing (beside an existing audit log)/
-    corrupt/stale index is a doctor advisory; the next
+    corrupt/stale index is the doctor `audit_index` advisory
+    (data-model.md DoctorRecord canonical enumeration); the next
     write-capable command rebuilds it from the JSONL under the
     audit flock. Queries (`audit --goal`, status gap counts)
     must return identical results with or without it.
@@ -1317,8 +1319,9 @@ this fallback chain is the only one, everywhere). Global options
     index (unreadable, schema-mismatched, or
     `indexed_through_seq` beyond the audit tail), a missing
     index beside an existing audit log, or a stale index
-    (`indexed_through_seq` behind the tail) is **advisory only,
-    never integrity**: read-only commands (`status`, `audit`,
+    (`indexed_through_seq` behind the tail) is the `audit_index`
+    advisory (data-model.md DoctorRecord canonical enumeration):
+    read-only commands (`status`, `audit`,
     `policy show`, `mode` show, `rollback --list`, resume-list)
     never rebuild, create, delete, or otherwise write the index
     (its bytes — or absence — are unchanged by the read), derive
@@ -1332,8 +1335,8 @@ this fallback chain is the only one, everywhere). Global options
     non-event lines, and the exit code is decided by the audit
     chain alone); the other read-only commands report no index
     field and are otherwise unaffected. Doctor reports it in
-    `advisories[]` (`check: audit_index`, `severity: advisory`)
-    and, being write-capable, rebuilds it under the audit flock
+    `advisories[]` under that canonical check and, being
+    write-capable, rebuilds it under the audit flock
     when it appends — on a corrupt audit it appends nothing, so
     it does not rebuild then either.
   - **Shared-lock timeout outcomes** are stated per writer in the

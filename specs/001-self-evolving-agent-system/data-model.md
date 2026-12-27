@@ -442,8 +442,10 @@ policy). A bootstrap that fails or exhausts into safe-limited adopts
 nothing: `<state-dir>/policy.json` stays where it was for the next
 attempt. If both files exist (crash between swap and removal),
 `current/policy.json` wins, the stale top-level file is ignored, doctor
-reports it as an advisory, and the next write-capable command removes
-it. Fresh fixed defaults are written only when neither file exists.
+reports it as the `stale_pre_bootstrap_policy` advisory
+(DoctorRecord canonical enumeration), and the next write-capable
+command removes it. Fresh fixed defaults are written only when
+neither file exists.
 Policy changes after bootstrap are never edits in place: they install a
 new generation by copy-forward (RecoveryPoint, generation carry-over).
 
@@ -510,7 +512,8 @@ credential name that doubles as an execution-altering variable
 would let the scrub/assignment rules be turned against the
 executor, so `policy set api_credential_env PATH` is exit 2
 `invalid_policy`, and a stored policy violating this is an
-integrity problem doctor names),
+integrity problem doctor names as `policy_valid` — DoctorRecord
+canonical enumeration),
 `license_policy.require_known_license` (bool),
 `license_policy.require_commercial_use` (bool),
 `gap_failure_threshold` (int 1..100),
@@ -920,11 +923,17 @@ missing recovery point), `recorded` (a fact recorded with no
 success/failure of its own: `goal.submitted`, `gap.recorded`,
 `routing.charge_recorded`, `audit.tail_truncated`,
 `doctor.checked` — doctor's verdict rides in `detail`, not
-`outcome`). **Order**: `seq` order is append order under the audit
-flock and is the only ordering; within one operation the event
-sequence is the one stated for that flow (policy: RecoveryPoint
-acceptance sequence; routing: plan.md; doctor: DoctorRecord;
-bootstrap: the **relative order** of `bootstrap.started` →
+`outcome`).
+**Audit order (canonical, normative — the sole statement of audit
+event ordering; every other document, and every other section of
+this one, incorporates it by reference and states only its local
+flow context)**: `seq` order is append order under the audit flock
+and is the only ordering. Within one operation the event sequence
+is the one stated for that flow (policy: RecoveryPoint acceptance
+sequence; routing: plan.md; doctor: DoctorRecord), subject in
+every flow to the `audit.tail_truncated` placement and
+failed-compensation rules below; bootstrap's sequence is stated
+here: the **relative order** of `bootstrap.started` →
 rejections/`bootstrap.selected` → `bootstrap.shadow_evaluation` →
 (catalog change only: `recovery.point_created` →
 `recovery.point_verified` for the pre-change point, before the
@@ -932,36 +941,78 @@ swap) → `recovery.point_created` → `recovery.point_verified`
 (post-selection point, after the swap) → `recovery.promoted` →
 `bootstrap.ready`/`bootstrap.safe_limited`/`bootstrap.failed` is
 normative, and the only events that may intervene in that sequence
-are `audit.tail_truncated`, `backend.daemon_started` (between
-`bootstrap.selected` and `bootstrap.shadow_evaluation`, when
-acquire starts a daemon), `recovery.safe_mode_cleared` and
-`gap.closed` (each after `recovery.promoted`, before
-`bootstrap.ready`, when safe mode was present / a gap closes),
-`policy.adopted` (after `recovery.promoted`, before
-`bootstrap.ready`, first bootstrap only — it therefore never
-intervenes in a catalog-change bootstrap, which requires a live
-generation), and `recovery.safe_mode_entered` (failed
-compensation only, immediately before `bootstrap.failed` —
-acceptance ordering); no other event intervenes.
-**`audit.tail_truncated` placement (general rule, every flow)**:
-it sits immediately before the event whose append required the
-verify-then-truncate that cleared an only-torn fragment, on any
-path — before `bootstrap.started` when the initial append
-truncates, before whichever event is appended next
-(`policy.adopted`/`bootstrap.ready`) when a torn `gap.closed`
-append left the fragment and the swap stands, immediately before
-`bootstrap.failed` on a failure path, and likewise before any
-other flow's next event; no other placement is permitted. On a
-bootstrap append failure after `recovery.promoted` was appended
-(acceptance ordering compensation), `bootstrap.failed` replaces
-`bootstrap.ready` after whatever intervening events were already
-appended; those events stand and no event follows
-`bootstrap.failed` in that run — on a failed compensation the
-`recovery.safe_mode_entered` above therefore precedes it.
-Routing gap closure likewise follows `routing.fallback` + `recovery.promoted` (GapRecord lifecycle).
-Rollback: `recovery.rollback` → `recovery.promoted`). A material
-event describing an act is appended (and fsynced) before the act
+are `audit.tail_truncated` (placement below),
+`backend.daemon_started` (between `bootstrap.selected` and
+`bootstrap.shadow_evaluation`, when acquire starts a daemon),
+`recovery.safe_mode_cleared` and `gap.closed` (each after
+`recovery.promoted`, before `bootstrap.ready`, when safe mode was
+present / a gap closes), `policy.adopted` (after
+`recovery.promoted`, before `bootstrap.ready`, first bootstrap
+only — it therefore never intervenes in a catalog-change
+bootstrap, which requires a live generation), and
+`recovery.safe_mode_entered` (failed compensation only, position
+below); no other event intervenes. On a bootstrap append failure
+after `recovery.promoted` was appended (acceptance ordering
+compensation), `bootstrap.failed` replaces `bootstrap.ready`
+after whatever intervening events were already appended; those
+events stand and no event follows `bootstrap.failed` in that run.
+Routing gap closure follows `routing.fallback` +
+`recovery.promoted` (GapRecord lifecycle); rollback is
+`recovery.rollback` → `recovery.promoted`. A material event
+describing an act is appended (and fsynced) before the act
 proceeds where the flow states it; completion events after.
+**`audit.tail_truncated` placement (general rule, every flow)**:
+the truncation and its `audit.tail_truncated` append happen
+together, under the audit flock, at the moment a write-capable
+writer verifies the complete-line prefix and clears an only-torn
+fragment (torn-tail mechanics below) — never deferred to a later
+command, and never before that verification. In `seq` terms it
+sits immediately before the next event appended in the same
+operation, on any path: before the writer's first appended event
+when the fragment predates the operation, and before whichever
+event is appended next when the operation's own torn append left
+the fragment mid-operation (e.g. a torn `gap.closed` append, the
+swap standing: truncation before the next appended event,
+`policy.adopted`/`bootstrap.ready` on that path). **Doctor
+terminal-truncation exception**: doctor truncates at its
+verification gates, before checks/eligibility/the form's act
+(DoctorRecord), so a doctor run may append no further event after
+a truncation — `--stop-daemon` eligibility refusing after the
+initial truncation, or mid-run audit corruption detected after a
+truncation (no append after detection) — and then
+`audit.tail_truncated` is the run's last appended event and
+stands; no event is appended solely to follow it, and the
+truncation is not undone or re-reported by a later command. That
+is the only placement with no following event in the operation;
+in every other case the next appended event follows it
+immediately, and no other placement is permitted.
+**Failed-compensation order**: when a compensating action itself
+fails (acceptance ordering), the safe-mode file is written first,
+then `recovery.safe_mode_entered` is appended iff the audit is
+appendable, then `bootstrap.failed` is appended iff the audit is
+appendable, as the run's last event; on the point-failure
+variants `recovery.point_failed` precedes both. When
+`recovery.safe_mode_entered` is appended, `bootstrap.failed` is
+the next event appended after it — immediately before it, with
+no intervening event (a fragment predating the safe-mode append
+is truncated before that append, per the placement rule, so
+`audit.tail_truncated` then sits before
+`recovery.safe_mode_entered`, never between it and
+`bootstrap.failed`). **Torn `recovery.safe_mode_entered`
+append — no retry**: if that append itself tears, leaving only a
+fragment, the event is not re-appended in that run; the
+safe-mode file stands, the report names the unaudited safe-mode
+entry, and the `bootstrap.failed` append truncates the fragment
+first, so the order in the chain is `audit.tail_truncated`
+(recording the lost seq range) immediately before
+`bootstrap.failed`, with no `recovery.safe_mode_entered` in the
+chain. If the safe-mode append fails without a fragment, or the
+audit is corrupt, likewise no `recovery.safe_mode_entered` is
+appended and `bootstrap.failed` follows iff the audit is
+appendable (a corrupt audit is never appended to); if the
+`bootstrap.failed` append itself tears, it is not retried in
+that run and the fragment is handled by the next write-capable
+command under the placement rule.
 **Pre-bootstrap audit (cycle 5)**: the audit log is created
 **before bootstrap**, not excepted from it — the first
 state-creating command (`policy set`/`mode set` pre-bootstrap, or
@@ -971,10 +1022,10 @@ event (`actor: operator`, `outcome: success`,
 `detail.pre_bootstrap: true`, `detail.recovery_point_id: null`).
 Bootstrap then appends to that same chain (it never starts a
 second one), and adoption of the pre-bootstrap policy appends
-`policy.adopted` after the recovery point is verified and
-`recovery.promoted` is emitted, before `bootstrap.ready` — i.e.
-only once adoption can no longer be rolled back by a point
-failure; the top-level file is removed at that same moment. Consequently `teli
+`policy.adopted` at the position the canonical audit-order
+statement above states — i.e. only once adoption can no longer
+be rolled back by a point failure; the top-level file is removed
+at that same moment. Consequently `teli
 audit` works pre-bootstrap whenever an audit log exists (exit 0,
 rendering it); `not_bootstrapped` for `audit` applies only when
 no audit log exists at all (contracts/cli.md). **Hash construction (exact)**: `hash` is
@@ -986,10 +1037,9 @@ where canonical JSON means keys sorted recursively, separators
 any other serialisation is a different (invalid) chain.
 Append-only; hash chain makes truncation/tampering detectable.
 **Torn tail**: a torn/partial last line (crash mid-append) is truncated
-**only by a write-capable command**, under the audit flock, before its
-first append (or, when its own torn append left the fragment
-mid-operation, before its next append — AuditEvent placement
-rule above) — and **only after verification**: still under the
+**only by a write-capable command**, under the audit flock, at the
+point the canonical audit-order statement above states — and
+**only after verification**: still under the
 flock, the writer first verifies the complete-line prefix
 (seq + hash chain, read-only) before truncating or appending
 anything. If any complete line is corrupt (unparseable non-tail
@@ -1015,8 +1065,9 @@ DoctorRecord). The AI `policy_revise` action is likewise a write-capable interna
 `resume` (no ID, list) — never truncate and never append: `audit`
 reports the torn tail as a warning and renders the valid prefix;
 `status` reports it in its output. A corrupt non-tail line is a hard
-integrity error (doctor names it; no command truncates it — or a
-torn fragment trailing it — away).
+integrity error (doctor names it as `audit_chain`, DoctorRecord
+canonical enumeration; no command truncates it — or a torn
+fragment trailing it — away).
 Material events fsync before the action they describe proceeds. Appends
 from concurrent CLI invocations are serialised by an exclusive `flock`
 on `state/audit.lock`: read tail (`seq`, `prev_hash`) + append + fsync-if-
@@ -1218,9 +1269,10 @@ rewritten by the next write-capable command with
 incarnation is unknowable and is never guessed). If the sources
 disagree with each other, or traces of points exist (snapshot
 dirs, audit point events) but no source yields an id, that is an
-integrity problem doctor names (`state_id_unrecoverable` /
-`state_id_mismatch`); no new identity is minted over existing
-traces, because that would orphan them silently. A pre-cycle-6
+integrity problem doctor names as `state_id_agreement`
+(`state_id_unrecoverable` / `state_id_mismatch` in `detail` —
+DoctorRecord canonical enumeration); no new identity is minted
+over existing traces, because that would orphan them silently. A pre-cycle-6
 state dir whose config/readiness record a path-derived id and
 which has no `state-id.json` adopts that recorded id by the
 recovery rule above — migration mints nothing. Read-only commands
@@ -1256,7 +1308,9 @@ first act after allocation, still under the lock, is creating the
 `snapshots/<id>/` directory as the reservation, so even a crash
 mid-creation leaves a trace the next scan sees; an incomplete
 reservation directory is listed as an unverified point, refused by
-rollback, reported by doctor as an advisory, and its id is burned.
+rollback, reported by doctor as the `unverified_points`
+advisory (DoctorRecord canonical enumeration), and its id is
+burned.
 Creation order is exactly: (1) allocate + reserve directory;
 (2) insert the `recovery_points` row into the **source generation's
 live DB** with `verified = false`, `manifest_hash = null`,
@@ -1306,13 +1360,15 @@ exactly one derived state, reported as `state` by
   makes it corrupt. **Doctor's snapshot-integrity check re-hashes
   every recorded-verified point** (not only currently-verified
   ones — that distinction is the whole point) and a `corrupt`
-  point is an **integrity failure**: doctor exits 1 and enters
+  point is an **integrity failure** (`snapshot_rehash`,
+  DoctorRecord canonical enumeration): doctor exits 1 and enters
   safe mode (DoctorRecord).
 - **`unverified`**: never recorded-verified — a burned reservation,
   a `recovery.point_failed` attempt, an incomplete snapshot, or a
   point with no audit acceptance/manifest record however intact
-  its files look. Doctor reports unverified points as an
-  **advisory** only (never integrity, never safe mode); rollback
+  its files look. Doctor reports unverified points as the
+  `unverified_points` **advisory** only (DoctorRecord canonical
+  enumeration); rollback
   refuses them exit 2 like corrupt points, but the report names
   the state so the two are never conflated.
 - **`retired`** (cycle 6): a formerly `corrupt` point the operator
@@ -1320,8 +1376,9 @@ exactly one derived state, reported as `state` by
   Retirement is checked **before** the corrupt test: a retired
   point's snapshot may still fail re-hash, but its state is
   `retired`, doctor's snapshot-integrity check **excludes** it
-  (reported as an advisory naming the justification, never
-  integrity, never safe mode), rollback refuses it exit 2
+  (reported as the `retired_points` advisory naming the
+  justification — DoctorRecord canonical enumeration), rollback
+  refuses it exit 2
   `invalid_state` with `details.state: retired`, the default
   rollback target skips it like any non-`verified` point, and its
   id remains burned for the allocator. Without retirement a single
@@ -1457,14 +1514,14 @@ live copy missing; snapshot-copy re-hash) — never for a bootstrap
 candidate, which must carry the repo manifest it adopts. Doctor
 reports a live generation with the marker, or with no copy yet,
 as the `catalog_changed_since_promotion` advisory naming the
-catalog as legacy-unknown (remedy: re-bootstrap to adopt), never
-as integrity and never as a known differing version; the
-advisory persists across policy/routing/rollback promotions of
-that generation until a bootstrap adopts the repo catalog. Doctor treats a live
-generation manifest differing from the repo manifest as an
-advisory (`catalog_changed_since_promotion` — re-bootstrap to
-adopt), not an integrity failure; the repo catalog files failing
-complete validation remains integrity. A policy/routing
+catalog as legacy-unknown (remedy: re-bootstrap to adopt;
+DoctorRecord canonical enumeration), never as a known differing
+version; the advisory persists across policy/routing/rollback
+promotions of that generation until a bootstrap adopts the repo catalog.
+Doctor treats a live generation manifest differing from the repo manifest as the
+`catalog_changed_since_promotion` advisory (re-bootstrap to
+adopt; DoctorRecord canonical enumeration); the repo catalog
+files failing complete validation remains integrity. A policy/routing
 candidate therefore promotes under the generation's existing
 catalog even when the repo catalog has moved on — the advisory
 persists until a bootstrap adopts the new catalog, and no
@@ -1627,7 +1684,7 @@ point never records a hoped-for acceptance, and nothing is
   `recovery.safe_mode_cleared` iff cleared, the `gap.closed`
   sweep, `policy.adopted` on a first bootstrap adopting a
   pre-bootstrap policy, and `bootstrap.ready`; audit order per
-  AuditEvent / the catalog-change bullet. **Swap / readiness /
+  the canonical AuditEvent audit-order statement. **Swap / readiness /
   safe-clear / append failure compensation (normative, every
   bootstrap — catalog-change, non-catalog re-bootstrap, and
   first bootstrap alike)**: the previous `readiness.json` and
@@ -1675,11 +1732,10 @@ point never records a hoped-for acceptance, and nothing is
   bootstrap, allocating fresh point ids. If a compensating
   action itself fails (swap-back/`current` removal, verbatim
   restore, or candidate removal), safe mode is entered
-  (`entered_by: bootstrap`, `recovery.safe_mode_entered`
-  audited if the audit is appendable, immediately before the
-  `bootstrap.failed` above, which remains the run's last event
-  — an `audit.tail_truncated` required by that append sits
-  between them, AuditEvent placement rule; if that safe-mode
+  (`entered_by: bootstrap`; the
+  `recovery.safe_mode_entered`/`bootstrap.failed` audit order,
+  including a torn safe-mode-entry append, is the canonical
+  AuditEvent failed-compensation order; if that safe-mode
   write itself fails, the report names it), the report states
   integrity is in doubt, and the exit is 1 `hard_failure` with
   `details.previous_retained: false`. The same
@@ -1687,10 +1743,9 @@ point never records a hoped-for acceptance, and nothing is
   post-selection point failure (exit 1
   `recovery_point_failed`, below) or the candidate removal
   after a pre-change point failure itself fails: safe mode
-  entered as above — `recovery.safe_mode_entered` immediately
-  before `bootstrap.failed`, after `recovery.point_failed` —
-  and `previous_retained: false`, the point failure keeping its
-  `recovery_point_failed` code.
+  entered as above, audit order per the same canonical
+  statement, and `previous_retained: false`, the point failure
+  keeping its `recovery_point_failed` code.
 - **Routing fallback**: the pre-switch point is created after
   candidate validation + acquire verification and records
   `acceptance {kind: routing_candidate_validation, passed:
@@ -1759,21 +1814,9 @@ point never records a hoped-for acceptance, and nothing is
   the failure stand, and no `bootstrap.ready` follows it. The
   operator's re-run is still a catalog change (the live copy
   still differs) and allocates fresh point ids. Audit order for a
-  catalog-change bootstrap is the relative order stated in
-  AuditEvent — `bootstrap.started` → rejections/
-  `bootstrap.selected` → `bootstrap.shadow_evaluation` →
-  `recovery.point_created`/`recovery.point_verified`
-  (`catalog_change`) → swap →
-  `recovery.point_created`/`recovery.point_verified`
-  (`bootstrap`) → `recovery.promoted` → `bootstrap.ready` — with
-  only the intervening events AuditEvent enumerates
-  (`audit.tail_truncated`, `backend.daemon_started`,
-  `recovery.safe_mode_cleared`, `gap.closed`,
-  `recovery.safe_mode_entered`) permitted between them; on
-  failure `bootstrap.failed` replaces `bootstrap.ready`
-  (preceded by `recovery.point_failed` on a point failure, and
-  on a failed compensation by `recovery.safe_mode_entered`
-  immediately before it).
+  catalog-change bootstrap, including which events may intervene
+  and the failure/failed-compensation order, is the canonical
+  AuditEvent audit-order statement, incorporated by reference.
   The reported recovery point — `recovery.promoted.detail.
   point_id`, `bootstrap.ready.detail.recovery_point_id`, and the
   CLI `recovery_point_id` — is always the **post-selection**
@@ -1828,7 +1871,8 @@ process: the daemon object reports `reachable: true`,
 `started_by: external`, `pid: null` (the answering process's pid
 is unknown and is never guessed from the stale record),
 `startable: false`. Read-only commands report exactly that (plus
-a `status` warning / doctor advisory `stale_daemon_record`); the
+a `status` warning / doctor `stale_daemon_record` advisory
+— DoctorRecord canonical enumeration); the
 next write-capable command that reads the map clears the stale
 key under the daemon lock, after which the daemon is simply
 external. `--stop-daemon` in this state refuses exit 2
@@ -1901,9 +1945,10 @@ start).
 always recorded — copied from `state/state-id.json` when first
 written, including a safe-limited record with no config; a
 pre-cycle-5 record missing the field is read as the recorded/
-recovered id, reported by doctor as an advisory, and rewritten on
-the next readiness write, never an integrity failure on its own), `state` is
-exactly `ready` | `safe-limited`, `reasons[]` is a (possibly empty)
+recovered id, reported by doctor as the
+`legacy_readiness_state_id` advisory (DoctorRecord canonical
+enumeration), and rewritten on the next readiness write),
+`state` is exactly `ready` | `safe-limited`, `reasons[]` is a (possibly empty)
 list of strings, `at` is the timestamp of the write, and `preset_id`
 is the ready preset's id or `null` when `safe-limited`. The file lives
 **outside any generation** (like `safe-mode.json`) and is written
@@ -1963,7 +2008,7 @@ with reason `readiness_preset_mismatch`, never silently ready):
 | `ready` | absent | either | `safe-limited` (integrity: ready record, no config) unless safe-mode, then `safe-mode` | exit 3 | integrity failure |
 | corrupt | any | either | `safe-limited` (`readiness_record_corrupt`, integrity) unless safe-mode, then `safe-mode` | exit 3, reason named, no goal | integrity failure; bootstrap/rollback is the repair |
 | any | corrupt | either | `safe-limited` (`config_corrupt`, integrity) unless safe-mode, then `safe-mode` | exit 3, no goal | integrity failure (contracts/cli.md corrupt-state table) |
-| any | any | corrupt file | `safe-mode` (fail closed: a corrupt safe-mode record is treated as safe mode present, reason `safe_mode_record_corrupt`) | exit 3 | integrity failure naming the record; `--clear-safe` only once it parses or is removed by a successful bootstrap/rollback |
+| any | any | corrupt file | `safe-mode` (fail closed: a corrupt safe-mode record is treated as safe mode present, reason `safe_mode_record_corrupt`) | exit 3 | `safe_mode_record` integrity failure (DoctorRecord canonical enumeration, incl. healthy/`--clear-safe` behaviour) |
 Bootstrap and rollback are the repairs that rewrite the record in
 every integrity row; neither is blocked by safe mode or
 safe-limited (their own interlocks still apply).
@@ -1990,52 +2035,132 @@ claim heartbeat (when a goal is active) plus this last-doctor record —
 there is **no separate heartbeat file**. With no active goal, heartbeat
 is not-applicable, never "stale".
 
-**Doctor check classification (normative, cycle 3; canonical
-enumeration — plan.md/contracts/cli.md summaries incorporate it
-by reference)**: every doctor check
-is exactly one of **integrity** or **advisory**, and each reported entry
-is `{check, severity, detail, remedy}`. Integrity checks: catalog
-manifest hashes (mismatch/missing/unlisted file), audit hash-chain
-verification (corrupt non-tail line or hash mismatch), snapshot
-re-hash of **every recorded-verified recovery point** — a point in
-state `corrupt` (RecoveryPoint point states) is an integrity
-failure even though it is no longer considered verified; doctor
-never scopes this check to currently-verified points only, and
-excludes exactly the `retired` points (operator-acknowledged,
-advisory) —
-config/policy
-schema + cross-field validity (incl. the `api_credential_env`
-name rules), readiness record present/valid/preset-and-state
-matching when a config exists, DB `integrity_check`, `current`
-symlink resolves to a complete generation, `state_id` agreement
-between config and readiness. Advisory checks: daemon down-but-startable,
-daemon unreachable/external, stale daemon record beside a
-reachable replacement (DaemonRecord), model not resident, stale
-claim awaiting reclaim, `unverified` (never recorded-verified)
-recovery points present, `retired` recovery points present
-(justification named), live generation `catalog-manifest.json` differing from
-the repo manifest (including the legacy-unknown marker / missing
-copy — generation carry-over), missing (beside an existing audit
-log)/stale/corrupt rebuildable audit index, corrupt resume-jump
-counter (`resume_jump_counter` — treated as `{null, 0}`,
-rewritten on the next claim, plan.md writer matrix), disk
-headroom below the state ceiling but approaching it, stale pre-bootstrap `policy.json`
-beside a live generation, torn audit tail (doctor verifies the
-prefix, truncates an only-torn tail first — below — and reports
-the truncation as an advisory). **Healthy means
-exactly: zero integrity problems.** Advisories never make doctor
-unhealthy and never change its exit code (0 healthy even with
-advisories; 1 iff an integrity problem exists), never block
-`--clear-safe`, and never enter safe mode; a down-but-startable daemon
-is advisory, full stop. Doctor is a **write-capable command**:
+**Doctor check classification (canonical enumeration, normative —
+the sole statement of doctor checks and their severities;
+plan.md, contracts/cli.md, tasks.md, and every other section of
+this document incorporate it by reference and state only local
+context; the closed `check` vocabulary in contracts/cli.md is
+exactly the check names below)**: every doctor check is exactly
+one of **integrity** or **advisory**, each reported entry is
+`{check, severity, detail, remedy}`, and every normative doctor
+outcome anywhere is one of these named checks — no other check
+name or severity exists. A check whose subject is expectedly
+absent in the current shape (no config/DB/generation/daemon in
+safe-limited or safe-mode-without-config, Doctor in safe-limited
+below) is not run and is not a problem; every other check runs
+in every form that runs checks.
+Integrity checks:
+- `catalog_manifest` — catalog manifest hashes / complete
+  validation (mismatch/missing/unlisted file, malformed catalog).
+- `audit_chain` — audit hash-chain verification (corrupt
+  non-tail line or hash mismatch, including a corrupt prefix with
+  a torn fragment trailing it).
+- `snapshot_rehash` — re-hash of **every recorded-verified
+  recovery point**; a point in state `corrupt` (RecoveryPoint
+  point states) is an integrity failure even though it is no
+  longer considered verified, doctor never scopes this check to
+  currently-verified points only, and it excludes exactly the
+  `retired` points (operator-acknowledged, advisory below).
+- `config_valid` / `policy_valid` — config/policy schema +
+  cross-field validity (incl. the `api_credential_env` name
+  rules; a stored policy violating them is `policy_valid`).
+- `readiness_record` — readiness record present/valid and
+  preset-and-state matching when a config exists, and the other
+  integrity rows of the readiness combinations table (missing/
+  corrupt record, mismatch, `safe-limited` record beside a
+  config, `ready` record with no config).
+- `db_integrity` — DB `integrity_check`.
+- `current_generation` — `current` symlink resolves to a
+  complete generation.
+- `state_id_agreement` — `state_id` agreement between config
+  and readiness and among the identity traces; disagreeing
+  sources, or point traces with no recoverable id
+  (`state_id_unrecoverable` / `state_id_mismatch`, named in
+  `detail`), are this check.
+- `safe_mode_record` — `safe-mode.json` present but
+  corrupt/unparseable/schema-invalid. It fails closed as safe
+  mode present (readiness combinations table): `healthy: false`,
+  plain doctor exits 1, and `--clear-safe` cannot clear it
+  (exit 1, record untouched) — doctor never overwrites, repairs,
+  or deletes a corrupt safe-mode record, and plain/`--safe`
+  treat it as safe mode already present (original file kept, no
+  duplicate `recovery.safe_mode_entered`); it clears only once
+  the record parses again (operator repair, after which
+  `--clear-safe` applies its usual zero-integrity rule) or a
+  successful bootstrap/rollback removes it. `doctor-last.json`/
+  `doctor.checked` are still written/appended naming it, subject
+  to the corrupt-audit rules below.
+Advisory checks:
+- `daemon_reachable` — daemon down-but-startable, or daemon
+  unreachable/external (detail distinguishes; doctor never
+  starts a daemon).
+- `stale_daemon_record` — stale daemon record beside a
+  reachable replacement (DaemonRecord), including a failed
+  clear of the stale key (detail names the failure).
+- `model_resident` — model not resident.
+- `stale_claim` — stale claim awaiting reclaim.
+- `unverified_points` — `unverified` (never recorded-verified)
+  recovery points present, incl. an incomplete reservation.
+- `retired_points` — `retired` recovery points present
+  (justification named).
+- `catalog_changed_since_promotion` — live generation
+  `catalog-manifest.json` differing from the repo manifest
+  (including the legacy-unknown marker / missing copy —
+  generation carry-over).
+- `audit_index` — missing (beside an existing audit log)/
+  stale/corrupt rebuildable audit index.
+- `resume_jump_counter` — corrupt resume-jump counter (treated
+  as `{null, 0}`, rewritten on the next claim, plan.md writer
+  matrix).
+- `disk_headroom` — disk headroom below the state ceiling but
+  approaching it.
+- `stale_pre_bootstrap_policy` — stale pre-bootstrap
+  `policy.json` beside a live generation, including a failed
+  removal of it (detail names the failure).
+- `torn_audit_tail` — torn audit tail (doctor verifies the
+  prefix, truncates an only-torn tail first — below — and
+  reports the truncation as this advisory).
+- `legacy_readiness_state_id` — legacy readiness record
+  missing `state_id` (Readiness): read as the recorded/
+  recovered id, rewritten on the next readiness write, never
+  an integrity failure on its own (a `state_id` that then
+  disagrees is `state_id_agreement`/`readiness_record` above).
+- `gap_index_row` — a GapRecord index row missing for an
+  audit-recorded gap, pending reconciliation by the next
+  write-capable command that reads gaps (plan.md writer
+  matrix); doctor reports it and does not itself insert the
+  row, so the advisory persists across doctor runs until that
+  reconciliation.
+- `stale_pidfile` — stale pidfile (pid dead or start-time
+  mismatched); doctor, as a write-capable observer, removes it
+  and reports this advisory, and a failed removal is this same
+  advisory with the failure named in `detail`, the record left
+  for the next write-capable observer.
+- `stale_holder_record` — stale maintenance holder record (a
+  dead holder entry, or an expired release grace); doctor, as a
+  write-capable observer, synthesizes/clears it per the plan.md
+  lock protocol and reports this advisory, and a failed
+  clear/synthesis is this same advisory with the failure named
+  in `detail`, the record left for the next write-capable
+  observer. A live holder and an unexpired grace are not this
+  advisory.
+**Healthy means exactly: zero integrity problems.** Advisories
+never make doctor unhealthy and never change its exit code
+(0 healthy even with advisories; 1 iff an integrity problem
+exists), never block `--clear-safe`, and never enter safe mode;
+a down-but-startable daemon is advisory, full stop. A failed
+stale-record clear/synthesis is advisory under the check above,
+never fatal. Doctor is a **write-capable command**:
 under the audit flock it first **verifies** the audit chain
 (complete-line prefix, read-only — AuditEvent torn-tail rule),
 and only if the sole defect is a torn final fragment does it
-truncate that fragment before checking (appending
-`audit.tail_truncated`); then it runs checks, writes
-`doctor-last.json`, and appends `doctor.checked` —
+truncate that fragment before checking; then it runs checks,
+writes `doctor-last.json`, and appends `doctor.checked` —
 verify-then-truncate-then-report, so the report describes the
-state after any truncation it performed. A corrupt prefix,
+state after any truncation it performed. The
+`audit.tail_truncated` placement, including the doctor
+terminal-truncation exception, is the canonical AuditEvent
+audit-order statement. A corrupt prefix,
 with or without a torn fragment, is never truncated or
 appended to (corrupt-audit rules below).
 **Doctor lock protocol (cycle 4, normative)** — lock ordering is
@@ -2063,9 +2188,9 @@ the audit chain under the audit flock (a corrupt prefix found
 now — torn fragment or not — puts the remaining writes under
 the corrupt-audit rules below: safe-mode file still written,
 no truncation, no `doctor-last.json`, no append; an only-torn
-tail found now is truncated and reported as an advisory of the
-final run), and **re-runs the integrity checks** under the
-exclusive hold, and the recheck is the final run: if the
+tail found now is truncated and reported as the
+`torn_audit_tail` advisory of the final run), and **re-runs the
+integrity checks** under the exclusive hold, and the recheck is the final run: if the
 recheck is clean (the fault was repaired concurrently), no safe mode is entered, `doctor-last.json` +
 `doctor.checked` record the clean recheck, exit 0; if problems
 remain, it writes `safe-mode.json`, then `doctor-last.json`, then
@@ -2113,8 +2238,10 @@ between the active-goal check and the kill. Inside the lock it
 first verifies the audit chain under the audit flock: a corrupt
 prefix (torn fragment or not) refuses exit 1 `integrity_failure`
 before eligibility or any act, with nothing truncated or
-written; an only-torn tail is truncated there (audited) and
-that truncation stands even if eligibility then refuses.
+written; an only-torn tail is truncated there and that
+truncation stands even if eligibility then refuses (the doctor
+terminal-truncation exception in the canonical AuditEvent
+audit-order statement).
 **Eligibility first (cycle 5)**: it then re-resolves
 `current`, reads the config's backend@endpoint, and refuses — exit 2 `goal_active` if a
 goal is `planning`/`running` in this state dir, exit 2
@@ -2142,8 +2269,9 @@ verified appendable) is checked inside the hold before any
 write or truncation — a corrupt prefix, torn fragment or not,
 refuses exit 1 `integrity_failure` with nothing truncated or
 written; on success it first truncates an only-torn tail
-(`audit.tail_truncated`), then appends
-`recovery.point_retired`, updates the DB row index, re-runs the checks, writes `doctor-last.json`, appends
+(placement per the canonical AuditEvent audit-order statement),
+then appends `recovery.point_retired`, updates the DB row
+index, re-runs the checks, writes `doctor-last.json`, appends
 `doctor.checked`, and exits with the post-retirement verdict
 (0/1, doctor object). It never enters or clears safe mode by
 itself.
@@ -2216,16 +2344,20 @@ truncates or appends. The same verification gate is re-applied
 immediately before each form's act and again before the final
 run's `doctor-last.json` write and audit append, so corruption
 appearing after the initial checks is caught the same way (an
-only-torn tail then is truncated and reported as an advisory of
-that final run, and the form proceeds normally). **Mid-run
-corruption, per form (normative)**: in every case below the
+only-torn tail then is truncated and reported as the
+`torn_audit_tail` advisory of that final run, placement per the
+canonical AuditEvent audit-order statement, and the form
+proceeds normally). **Mid-run corruption, per form (normative)**: in every case below the
 doctor object (where stated) carries an `audit_chain` integrity
 entry in `problems[]`, `healthy: false`, and a `warnings[]` entry
 `audit_chain: audit_corrupt …` naming the skipped
 `doctor-last.json` write and audit append(s); no event is
 appended after the corruption is detected, and events already
-appended stand. `--safe`: the safe-mode file is still written
-(or the existing record kept), no `doctor-last.json`, no
+appended stand (an `audit.tail_truncated` appended before
+detection is then the run's last event — the doctor
+terminal-truncation exception in the canonical AuditEvent
+audit-order statement). `--safe`: the safe-mode file is still
+written (or the existing record kept), no `doctor-last.json`, no
 `doctor.checked`/`recovery.safe_mode_entered` append, exit 0
 doctor object. `--clear-safe`: corruption at the pre-act gate
 means safe mode is **not** cleared, exit 1 doctor object; if it
@@ -2258,14 +2390,14 @@ exit 1 doctor object). Repair of a
 corrupt audit is manual/operator (restore from backup); no command truncates,
 rewrites, or rolls back a corrupt audit log.
 **Doctor in safe-limited (cycle 4)**: with a `safe-limited` readiness
-record and no config, doctor still runs: integrity checks are catalog
-manifest hashes, audit chain (if an audit log exists), readiness
-record validity, and snapshot re-hash for every
-recorded-verified point (a `corrupt` point is integrity here too); absent config/DB/`current` is the expected safe-limited shape,
-not an integrity problem; the daemon object is `null` and daemon
-reachability is not checked. A corrupt readiness record, or a config
-present beside a safe-limited record, is integrity (Readiness
-above).
+record and no config, doctor still runs the canonical check
+enumeration above, with the applicability rule stated there:
+absent config/DB/`current` is the expected safe-limited shape,
+not an integrity problem, the daemon object is `null` and daemon
+reachability is not checked, and the checks that do run keep
+their canonical severities (a `corrupt` point, a corrupt
+readiness record, a config present beside a safe-limited record,
+and a corrupt safe-mode record are integrity here too).
 
 ## ModelLock registry (JSON: `state/model-lock.json` + `state/model-lock.lock`)
 
@@ -2360,14 +2492,14 @@ that capability, whatever its `cause` — or the record is
 superseded. **Closure sweep (normative)**: every successful
 bootstrap and every successful routing swap runs the sweep, so
 a closure missed by an earlier failure is retried by the next
-swap. Bootstrap closes after `recovery.promoted` (and after any
-`recovery.safe_mode_cleared`), before `bootstrap.ready`, inside
-its exclusive hold — a bootstrap that fails before the sweep
+swap. Bootstrap closes inside its exclusive hold, at the
+`gap.closed` position in the canonical AuditEvent audit-order
+statement — a bootstrap that fails before the sweep
 closes nothing; closures already appended before a later
 `bootstrap.ready` append failure stand and are not reopened
 when that failure's compensation rolls the swap back
-(acceptance ordering). Routing closes after `routing.fallback` +
-`recovery.promoted`, before the goal continues. Per gap, in
+(acceptance ordering). Routing closes at the position that
+statement states, before the goal continues. Per gap, in
 `detected_at` order: append `gap.closed` `{gap_id, capability,
 cause, dedup_key, preset_id, closed_by}` (material, fsynced;
 actor per AuditEvent), then write the row — `status: closed`,

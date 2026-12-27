@@ -211,10 +211,9 @@ uv run teli rollback --to S1 --state-dir "$S"; echo "exit=$?"
 ```
 
 Expected: doctor re-hashes every recorded-verified point, names
-S1's hash mismatch as the integrity failure with a remedy (exit 1 —
-integrity, not advisory, because S1 was recorded verified before
-it was corrupted; a never-verified point in the same report would
-be advisory only, as would a down-but-startable daemon) and enters safe mode;
+S1's hash mismatch as the `snapshot_rehash` integrity failure
+with a remedy (exit 1; check names/severities per the canonical
+data-model.md DoctorRecord enumeration) and enters safe mode;
 the corrupt point is listed (`state: corrupt`, `verified: false`)
 but refused with no state change;
 rollback to the verified point works from safe mode, clears it, and
@@ -226,7 +225,8 @@ detached-HEAD tag checkout, DB reconciled, readiness rewritten
 audit log, which is never rolled back. A corrupt point blocks `doctor --clear-safe` until the operator
 retires it with `doctor --retire-point S<n> --justification …`
 (audited acknowledgement; snapshot and tag retained, doctor then
-reports it as an advisory, rollback to it stays refused).
+reports it as the `retired_points` advisory, rollback to it stays
+refused).
 Rollback with a
 queued/paused/blocked goal present refuses (exit 2, listing it) unless
 `--force`. With no recovery points at all (e.g. safe-limited),
@@ -302,6 +302,9 @@ audit (read-only commands report; doctor
 verify-then-truncate-then-reports — a corrupt prefix with a torn
 fragment is never truncated),
 re-bootstrap exhaustion retaining the previous ready configuration.
+Audit-order and doctor-check expectations in these scenarios are
+the canonical data-model.md AuditEvent audit-order statement and
+DoctorRecord enumeration, incorporated by reference.
 
 ## Explicitly not validated in v1
 

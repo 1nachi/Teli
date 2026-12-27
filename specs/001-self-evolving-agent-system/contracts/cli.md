@@ -110,7 +110,7 @@ that cannot proceed; it is never `usage`/`not_bootstrapped`/
 | Corrupt `policy.json` | `status` exit 0, `autonomy_mode: null`, corruption in `integrity_problems[]`; `policy show`/`mode` show exit 1 `integrity_failure`; `policy set`/`mode` set exit 1 `integrity_failure`, nothing written (no recovery point taken over a corrupt policy); `run` exit 1 `integrity_failure`, no goal persisted; `doctor` integrity exit 1; repair is rollback, or bootstrap only with `--force` after the operator removes/replaces the file (bootstrap never silently discards a corrupt policy) |
 | Corrupt DB (`teli.db` fails `integrity_check`/unreadable) | `status` exit 0 degraded: `goals: []`, `active_goal_id: null`, `open_gaps: null`, `last_recovery_point_id: null`, corruption in `integrity_problems[]` (arrays stay arrays; `open_gaps` is the one stated `null`-when-unknown count); `run`/`resume`/`pause`/`stop` exit 1 `integrity_failure`, no goal persisted/changed; `rollback --list` exit 0 listing from snapshot dirs + in-scope tags + audit (union minus DB rows); `rollback` proceeds only with `--force` (live goals unknowable — stated in output), otherwise exit 1 `integrity_failure`; `bootstrap` exit 1 `integrity_failure`, previous state retained (it does not copy-forward or discard a corrupt DB); `doctor` integrity exit 1 |
 | Corrupt audit (non-tail line / hash mismatch) | `audit` renders the valid prefix, then a final `{"integrity_failure": true, ...}` line (`--json`) / stderr warning (human), exit 1; `status` exit 0 naming it in `integrity_problems[]`; write-capable commands exit 1 `integrity_failure` before appending (nothing truncates a corrupt non-tail line) — including `bootstrap`/`rollback`, which therefore cannot repair over a corrupt audit; plain/`--safe`/`--clear-safe` `doctor` still runs: plain/`--safe` still enter/write safe mode by file, but `--clear-safe` **cannot clear safe mode while the audit is corrupt** (safe mode remains, or is restored/entered if corruption is detected after the clear — doctor section); no form writes `doctor-last.json` or appends an audit event (doctor object, exit per form, `warnings[]` names the skipped writes); `doctor --stop-daemon`/`--retire-point` refuse exit 1 `integrity_failure` before acting (data-model.md DoctorRecord). Verification of the complete-line prefix under the audit flock precedes any truncation: an only-torn **tail** is not corruption (verify-then-truncate-then-report), but a corrupt prefix with a torn fragment trailing it is corrupt — fragment left in place, nothing truncated or appended |
-| Corrupt safe-mode record | Fail closed as safe mode present (combinations table); `status` exit 0, `safe_mode: {entered_at: null, reason: "safe_mode_record_corrupt", entered_by: null}`; `doctor` integrity exit 1 |
+| Corrupt safe-mode record | Fail closed as safe mode present (combinations table); `status` exit 0, `safe_mode: {entered_at: null, reason: "safe_mode_record_corrupt", entered_by: null}` and the corruption named in `integrity_problems[]` as `safe_mode_record`; `doctor` `safe_mode_record` integrity exit 1, healthy/`--clear-safe` behaviour per the canonical data-model.md DoctorRecord enumeration |
 | Malformed catalog (bad JSON/schema/cross-validation/hash mismatch — data-model.md complete list) | `bootstrap` exit 1 `integrity_failure`, no config/readiness change, reasons in `details`; `doctor` integrity problem exit 1 (doctor object); `policy set`/`mode` set candidate check fails exit 1 `integrity_failure`, nothing written; `status`/`run` do not load the catalog and are unaffected |
 | Malformed operator input (unknown preset/key/goal, invalid mode/value/cwd, bad flag form) | Exit 2 with `invalid_preset`/`invalid_policy`/`unknown_goal`/`usage` as tabulated — never `integrity_failure` |
 Bootstrap recovery-point snapshot failure is exit 1
@@ -166,15 +166,19 @@ under its command:
 - `integrity_problems[]` (status) and doctor
   `problems[]`/`advisories[]` entries: `{check, detail, remedy}`
   (status) / `{check, severity, detail, remedy}` (doctor,
-  `severity` exactly `integrity|advisory`); `check` is one of
-  `catalog_manifest`, `audit_chain`, `snapshot_rehash`,
-  `config_valid`, `policy_valid`, `readiness_record`,
-  `db_integrity`, `current_generation`, `state_id_agreement`,
+  `severity` exactly `integrity|advisory`); `check` is exactly
+  one of the canonical data-model.md DoctorRecord enumeration
+  names, with the severity stated there: `catalog_manifest`,
+  `audit_chain`, `snapshot_rehash`, `config_valid`,
+  `policy_valid`, `readiness_record`, `db_integrity`,
+  `current_generation`, `state_id_agreement`, `safe_mode_record`,
   `daemon_reachable`, `stale_daemon_record`, `model_resident`,
   `stale_claim`, `unverified_points`, `retired_points`,
-  `catalog_changed_since_promotion`, `audit_index`, `disk_headroom`,
+  `catalog_changed_since_promotion`, `audit_index`,
+  `resume_jump_counter`, `disk_headroom`,
   `stale_pre_bootstrap_policy`, `torn_audit_tail`,
-  `resume_jump_counter`. `detail`/`remedy` are human strings,
+  `legacy_readiness_state_id`, `gap_index_row`, `stale_pidfile`,
+  `stale_holder_record`. `detail`/`remedy` are human strings,
   never `null`.
 - `heartbeat`: `{state, active_goal_id, claim_heartbeat_at,
   age_seconds}`; `age_seconds` is an integer ≥ 0 when `state` is
@@ -276,8 +280,9 @@ data-model.md RecoveryPoint).
   still-live state → swap → post-selection `bootstrap` point →
   readiness write → safe-mode clear → `recovery.promoted` →
   `recovery.safe_mode_cleared` iff cleared → `gap.closed` sweep
-  → `bootstrap.ready` (relative audit order; only the
-  intervening events data-model.md AuditEvent enumerates);
+  → `bootstrap.ready` (audit order, including which events may
+  intervene, per the canonical data-model.md AuditEvent
+  audit-order statement);
   failures before the pre-change point allocate none, a
   pre-change point failure aborts before the swap, and a
   post-selection point failure rolls the swap back retaining
@@ -519,8 +524,9 @@ truncates a torn tail**: a torn last line is reported as a warning
 (stderr; with `--json`, a final `{"torn_tail": true, ...}` line) and the
 valid prefix is rendered; the next write-capable command (closed
 enumeration, data-model.md — `doctor` included) truncates it
-after verifying the prefix (a corrupt prefix is never truncated,
-data-model.md). A missing (beside an existing audit log)/
+under the canonical data-model.md AuditEvent audit-order
+statement (a corrupt prefix is never truncated). A missing
+(beside an existing audit log)/
 corrupt/stale audit index (`state/audit-index.db`, a cache,
 never a source) changes nothing `audit` renders: it scans
 `audit.jsonl` directly, never rebuilds/creates/writes the
@@ -748,30 +754,21 @@ target is the newest `verified` point, skipping retired points.
   doubt).
 
 ### `teli doctor [--safe | --clear-safe | --stop-daemon | --retire-point S<n> --justification TEXT]`
-Deterministic health checks, each classified **integrity** or
-**advisory** (canonical check enumeration: data-model.md
-DoctorRecord, incorporated by reference; summary here): catalog
-hashes (manifest excludes itself, complete validation), audit
-chain integrity,
-re-hash of every recorded-verified snapshot (a `corrupt` point is
-integrity; a never-verified or `retired` point is advisory),
-config/policy/readiness validity, DB integrity, `current` resolution
-(integrity); daemon reachability (a down-but-startable daemon is
-**advisory** — doctor never starts a daemon, and it never makes doctor
-unhealthy), model residency, stale claim, unverified points,
-catalog-changed-since-promotion, missing (beside an existing
-audit log)/stale/corrupt audit index, corrupt resume-jump
-counter, stale pre-bootstrap policy, disk headroom (advisory). **Healthy means exactly zero integrity problems**;
-advisories are reported but exit stays 0. Doctor is a **write-capable
-command** (verify-then-truncate-then-report): under the audit
-flock it first verifies the complete-line prefix, and only if
-the sole defect is a torn final fragment truncates it
-(appending `audit.tail_truncated`, reported as an advisory),
-then runs checks,
-records `state/doctor-last.json`, and audits `doctor.checked`. Works
-in safe-limited and safe mode; this is the recovery core's front door.
-Safe mode is entered only on an integrity failure (or `--safe`), never
-on an advisory and never on a stale claim alone (reclaim first, then
+Deterministic health checks: the checks, their names and
+**integrity**/**advisory** severities, the healthy definition,
+and the `--clear-safe` outcome for every check (including a
+corrupt safe-mode record) are the canonical data-model.md
+DoctorRecord enumeration, incorporated by reference — no check
+list is restated here. Doctor never starts a daemon. Doctor is
+a **write-capable command** (verify-then-truncate-then-report,
+`audit.tail_truncated` placement per the canonical
+data-model.md AuditEvent audit-order statement): it runs the
+canonical checks, records `state/doctor-last.json`, and audits
+`doctor.checked` (per-form order and corrupt-audit behaviour:
+data-model.md DoctorRecord). Works in safe-limited and safe
+mode; this is the recovery core's front door. Safe mode is
+entered only on an integrity failure (or `--safe`), never on an
+advisory and never on a stale claim alone (reclaim first, then
 integrity decides). **Lock protocol (cycle 4)**: plain `doctor`
 holds maintenance **shared** for its checks (120 s wait; timeout
 exit 2 `maintenance_timeout`, nothing written), releasing and
@@ -781,9 +778,10 @@ on an integrity failure; `--safe`, `--clear-safe`,
 **exclusive** for their whole run (120 s wait; timeout exit 2,
 safe mode/daemon/point untouched).
 Ordering maintenance → daemon → audit throughout (data-model.md
-DoctorRecord). In safe-limited with no config, doctor checks catalog/
-audit/readiness/snapshots only; absent config/DB is expected, not
-integrity, and the daemon object is `null`.
+DoctorRecord). In safe-limited with no config, doctor runs the
+canonical enumeration with its applicability rule (data-model.md
+DoctorRecord); absent config/DB is expected, not integrity, and
+the daemon object is `null`.
 - Plain `doctor` checks are snapshot-consistent (one resolved
   generation under the shared hold); on integrity problems it
   rechecks under exclusive before entering safe mode, and
