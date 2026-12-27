@@ -749,16 +749,19 @@ target is the newest `verified` point, skipping retired points.
 
 ### `teli doctor [--safe | --clear-safe | --stop-daemon | --retire-point S<n> --justification TEXT]`
 Deterministic health checks, each classified **integrity** or
-**advisory** (data-model.md DoctorRecord): catalog hashes (manifest
-excludes itself, complete validation), audit chain integrity,
+**advisory** (canonical check enumeration: data-model.md
+DoctorRecord, incorporated by reference; summary here): catalog
+hashes (manifest excludes itself, complete validation), audit
+chain integrity,
 re-hash of every recorded-verified snapshot (a `corrupt` point is
 integrity; a never-verified or `retired` point is advisory),
 config/policy/readiness validity, DB integrity, `current` resolution
 (integrity); daemon reachability (a down-but-startable daemon is
 **advisory** — doctor never starts a daemon, and it never makes doctor
 unhealthy), model residency, stale claim, unverified points,
-catalog-changed-since-promotion, disk
-headroom (advisory). **Healthy means exactly zero integrity problems**;
+catalog-changed-since-promotion, missing (beside an existing
+audit log)/stale/corrupt audit index, corrupt resume-jump
+counter, stale pre-bootstrap policy, disk headroom (advisory). **Healthy means exactly zero integrity problems**;
 advisories are reported but exit stays 0. Doctor is a **write-capable
 command** (verify-then-truncate-then-report): under the audit
 flock it first verifies the complete-line prefix, and only if

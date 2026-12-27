@@ -932,26 +932,33 @@ swap) → `recovery.point_created` → `recovery.point_verified`
 (post-selection point, after the swap) → `recovery.promoted` →
 `bootstrap.ready`/`bootstrap.safe_limited`/`bootstrap.failed` is
 normative, and the only events that may intervene in that sequence
-are `audit.tail_truncated` (before `bootstrap.started`, when the
-initial append truncates an only-torn tail; or, on the failure
-path, immediately before `bootstrap.failed`, when the
-generalized compensation rule's verify-then-truncate clears an
-only-torn fragment left by a torn append),
-`backend.daemon_started` (between `bootstrap.selected` and
-`bootstrap.shadow_evaluation`, when acquire starts a daemon),
-`recovery.safe_mode_cleared` and `gap.closed` (each after
-`recovery.promoted`, before `bootstrap.ready`, when safe mode was
-present / a gap closes), and `policy.adopted` (after
-`recovery.promoted`, before `bootstrap.ready`, first bootstrap
-only — it therefore never intervenes in a catalog-change
-bootstrap, which requires a live generation); no other event
-intervenes. On a bootstrap append failure after
-`recovery.promoted` was appended (acceptance ordering
-compensation), `bootstrap.failed` replaces `bootstrap.ready`
-after whatever intervening events were already appended; those
-events stand and no event follows `bootstrap.failed` in that
-run. Routing gap closure likewise follows
-`routing.fallback` + `recovery.promoted` (GapRecord lifecycle).
+are `audit.tail_truncated`, `backend.daemon_started` (between
+`bootstrap.selected` and `bootstrap.shadow_evaluation`, when
+acquire starts a daemon), `recovery.safe_mode_cleared` and
+`gap.closed` (each after `recovery.promoted`, before
+`bootstrap.ready`, when safe mode was present / a gap closes),
+`policy.adopted` (after `recovery.promoted`, before
+`bootstrap.ready`, first bootstrap only — it therefore never
+intervenes in a catalog-change bootstrap, which requires a live
+generation), and `recovery.safe_mode_entered` (failed
+compensation only, immediately before `bootstrap.failed` —
+acceptance ordering); no other event intervenes.
+**`audit.tail_truncated` placement (general rule, every flow)**:
+it sits immediately before the event whose append required the
+verify-then-truncate that cleared an only-torn fragment, on any
+path — before `bootstrap.started` when the initial append
+truncates, before whichever event is appended next
+(`policy.adopted`/`bootstrap.ready`) when a torn `gap.closed`
+append left the fragment and the swap stands, immediately before
+`bootstrap.failed` on a failure path, and likewise before any
+other flow's next event; no other placement is permitted. On a
+bootstrap append failure after `recovery.promoted` was appended
+(acceptance ordering compensation), `bootstrap.failed` replaces
+`bootstrap.ready` after whatever intervening events were already
+appended; those events stand and no event follows
+`bootstrap.failed` in that run — on a failed compensation the
+`recovery.safe_mode_entered` above therefore precedes it.
+Routing gap closure likewise follows `routing.fallback` + `recovery.promoted` (GapRecord lifecycle).
 Rollback: `recovery.rollback` → `recovery.promoted`). A material
 event describing an act is appended (and fsynced) before the act
 proceeds where the flow states it; completion events after.
@@ -980,7 +987,9 @@ any other serialisation is a different (invalid) chain.
 Append-only; hash chain makes truncation/tampering detectable.
 **Torn tail**: a torn/partial last line (crash mid-append) is truncated
 **only by a write-capable command**, under the audit flock, before its
-first append — and **only after verification**: still under the
+first append (or, when its own torn append left the fragment
+mid-operation, before its next append — AuditEvent placement
+rule above) — and **only after verification**: still under the
 flock, the writer first verifies the complete-line prefix
 (seq + hash chain, read-only) before truncating or appending
 anything. If any complete line is corrupt (unparseable non-tail
@@ -1667,16 +1676,21 @@ point never records a hoped-for acceptance, and nothing is
   action itself fails (swap-back/`current` removal, verbatim
   restore, or candidate removal), safe mode is entered
   (`entered_by: bootstrap`, `recovery.safe_mode_entered`
-  audited if the audit is appendable; if that safe-mode write
-  itself fails, the report names it), the report states
+  audited if the audit is appendable, immediately before the
+  `bootstrap.failed` above, which remains the run's last event
+  — an `audit.tail_truncated` required by that append sits
+  between them, AuditEvent placement rule; if that safe-mode
+  write itself fails, the report names it), the report states
   integrity is in doubt, and the exit is 1 `hard_failure` with
   `details.previous_retained: false`. The same
   failed-compensation rule applies when the swap-back after a
   post-selection point failure (exit 1
   `recovery_point_failed`, below) or the candidate removal
   after a pre-change point failure itself fails: safe mode
-  entered as above and `previous_retained: false`, the point
-  failure keeping its `recovery_point_failed` code.
+  entered as above — `recovery.safe_mode_entered` immediately
+  before `bootstrap.failed`, after `recovery.point_failed` —
+  and `previous_retained: false`, the point failure keeping its
+  `recovery_point_failed` code.
 - **Routing fallback**: the pre-switch point is created after
   candidate validation + acquire verification and records
   `acceptance {kind: routing_candidate_validation, passed:
@@ -1754,9 +1768,12 @@ point never records a hoped-for acceptance, and nothing is
   (`bootstrap`) → `recovery.promoted` → `bootstrap.ready` — with
   only the intervening events AuditEvent enumerates
   (`audit.tail_truncated`, `backend.daemon_started`,
-  `recovery.safe_mode_cleared`, `gap.closed`) permitted between
-  them; on failure `bootstrap.failed` replaces `bootstrap.ready`
-  (preceded by `recovery.point_failed` on a point failure).
+  `recovery.safe_mode_cleared`, `gap.closed`,
+  `recovery.safe_mode_entered`) permitted between them; on
+  failure `bootstrap.failed` replaces `bootstrap.ready`
+  (preceded by `recovery.point_failed` on a point failure, and
+  on a failed compensation by `recovery.safe_mode_entered`
+  immediately before it).
   The reported recovery point — `recovery.promoted.detail.
   point_id`, `bootstrap.ready.detail.recovery_point_id`, and the
   CLI `recovery_point_id` — is always the **post-selection**
@@ -1973,7 +1990,9 @@ claim heartbeat (when a goal is active) plus this last-doctor record —
 there is **no separate heartbeat file**. With no active goal, heartbeat
 is not-applicable, never "stale".
 
-**Doctor check classification (normative, cycle 3)**: every doctor check
+**Doctor check classification (normative, cycle 3; canonical
+enumeration — plan.md/contracts/cli.md summaries incorporate it
+by reference)**: every doctor check
 is exactly one of **integrity** or **advisory**, and each reported entry
 is `{check, severity, detail, remedy}`. Integrity checks: catalog
 manifest hashes (mismatch/missing/unlisted file), audit hash-chain
@@ -1996,8 +2015,11 @@ claim awaiting reclaim, `unverified` (never recorded-verified)
 recovery points present, `retired` recovery points present
 (justification named), live generation `catalog-manifest.json` differing from
 the repo manifest (including the legacy-unknown marker / missing
-copy — generation carry-over), stale/corrupt rebuildable audit index, disk headroom below the
-state ceiling but approaching it, stale pre-bootstrap `policy.json`
+copy — generation carry-over), missing (beside an existing audit
+log)/stale/corrupt rebuildable audit index, corrupt resume-jump
+counter (`resume_jump_counter` — treated as `{null, 0}`,
+rewritten on the next claim, plan.md writer matrix), disk
+headroom below the state ceiling but approaching it, stale pre-bootstrap `policy.json`
 beside a live generation, torn audit tail (doctor verifies the
 prefix, truncates an only-torn tail first — below — and reports
 the truncation as an advisory). **Healthy means
