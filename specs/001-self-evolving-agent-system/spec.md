@@ -5,6 +5,15 @@
 **Status**: Draft  
 **Input**: User description: "see @old-project/SPECIFICATION.md , you are not forced to take it work by word by to see the meaning of those specs and choose the specs for the current project according to them."
 
+## Clarifications
+
+### Session 2026-12-27
+
+- Q: What must the first working release of Teli include for you to call it a success? → A: Bootstrap on a host plus coding/terminal goal execution with audit and rollback basics; GUI computer-use and self-evolution come later.
+- Q: Which machines must the first release actually run on? → A: Linux x86_64 with NVIDIA GPU first (the operator's machine as reference host); portable design, other hosts validated later.
+- Q: Where should Teli models come from by default in the first release? → A: Local-first — catalog models run on the host; remote APIs only if the operator opts in.
+- Q: By default, which actions should Teli ask permission for before doing them? → A: Only destructive, irreversible or outward-facing actions; routine work is free. This is a default only — other autonomy modes (ask-always, never-ask) must remain available and switchable.
+
 ## User Scenarios & Testing *(mandatory)*
 
 ### User Story 1 - Bootstrap and Operate on a New Host (Priority: P1)
@@ -202,6 +211,12 @@ can interrupt or stop execution.
 - **FR-022**: System MUST keep governance, requirements, and implementation planning as separate
   managed artifacts so changes to one do not silently rewrite the others.
 
+- **FR-023**: System MUST support multiple autonomy modes governing when operator approval is
+  required (at minimum: ask before any state change; ask only before destructive, irreversible
+  or outward-facing actions; never ask). The default mode is ask-only-before-destructive;
+  the active mode MUST be switchable by the operator and revisable by the AI under the
+  constitution, with changes recorded in the audit history.
+
 ### Key Entities *(include if feature involves data)*
 
 - **Host Profile**: The observed capabilities, constraints, and policy-relevant facts about the
@@ -246,10 +261,12 @@ can interrupt or stop execution.
 
 - The initial operator is a technical or semi-technical user who can install the system and provide
   high-level goals.
+- For v1, a supported host is Linux x86_64 with an NVIDIA GPU (reference host: the operator's machine); the design remains portable to other hosts, which are validated in later releases.
 - Supported hosts provide sufficient resources for at least one safe operating configuration, even if
   that configuration has reduced capability.
-- The system may use local and/or remote model providers depending on host capabilities and active
-  policy; offline operation is supported only when required resources are already available locally.
+- Model providers are local-first by default: catalog models run on the host, and remote APIs are
+  used only when the operator explicitly opts in. Offline operation is supported when required
+  resources are already available locally.
 - Desktop and browser automation depend on the host's available accessibility/screen-control
   permissions and interface availability.
 - Initial releases prioritize correctness, recoverability, and auditability over maximum autonomy or
@@ -270,7 +287,14 @@ can interrupt or stop execution.
 
 ## Scope Boundaries
 
-**In scope**:
+**First release (v1) scope** (clarified 2026-12-27):
+
+- Host-aware bootstrap and configuration selection (User Story 1).
+- Coding and terminal/file goal execution with verification (the coding half of User Story 2).
+- Audit history, recovery points and rollback basics (User Stories 3 and 5, basic form).
+- Deferred beyond v1: desktop GUI / browser computer-use, and evidence-driven self-evolution (User Story 4).
+
+**In scope** (full feature, across releases):
 
 - Host-aware bootstrap and configuration selection.
 - Goal-driven planning, execution, verification, and reporting for coding and computer-use tasks.
