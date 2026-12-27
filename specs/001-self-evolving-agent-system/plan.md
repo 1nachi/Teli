@@ -193,7 +193,7 @@ committed.
    candidate (license policy → model+KV ≤ usable VRAM − headroom → disk →
    runtime present → digest known). First valid preset wins; every rejection
    is audit-logged with its reason.
-3. **Acquire**: if the model is already in the local Ollama store with the
+3. **Acquire**: if the model is already in the selected backend's local store with the
    catalog digest, use it (zero-download path). Otherwise download with a
    budget cap, verify SHA-256/digest before first use (FR-020); unverified
    artifacts are never loaded.
@@ -242,10 +242,13 @@ to audit.
 
 - One resident local model at a time, enforced by a file lock + registry
   (`model_lock.py`); acquire refuses a second distinct model.
-- v1 backend: Ollama (already installed, models already cached — the fastest
-  honest path to a working system). Adapter interface (`start/chat/stop/
-  metrics`) keeps llama.cpp/vLLM/API backends addable without control-loop
-  changes (Principle VI).
+- No backend is primary. Each catalog preset declares its eligible
+  backends (Ollama, llama.cpp, vLLM, MLX, remote API); the validator picks
+  the best fit for the probed host (availability, memory fit, required
+  features such as hybrid offload) and audits the choice with evidence.
+  First adapters implemented: Ollama and llama.cpp; vLLM/MLX/API implement
+  the same adapter contract (`start/chat/stop/metrics`) as presets need
+  them, with no control-loop changes (Principle VI, research.md R-03).
 - Unload-after-goal semantics (e.g. Ollama `keep_alive=0`, llama.cpp server
   stop): unload after goal completion or idle
   timeout; wait for VRAM release before next acquire. Context size is set
